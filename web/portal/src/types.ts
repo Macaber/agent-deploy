@@ -20,6 +20,21 @@ export interface WorkspaceItem {
   startedAt?: string;
 }
 
+export interface WorkspaceListResponse {
+  items: WorkspaceItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface WorkspaceStats {
+  running: number;
+  idle: number;
+  failed: number;
+  total: number;
+}
+
 export interface VolumeMount {
   id: string;
   mountPath: string;

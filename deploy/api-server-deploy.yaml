@@ -45,9 +45,8 @@ metadata:
   labels:
     app: api-server
 spec:
-  # 双副本：api-server 是创建/唤醒 workspace 的唯一入口，单副本重启期间所有请求
-  # 都会变成 502。需要 HA 的场景可继续上调，并配合下方 PDB。
-  replicas: 2
+  # 三副本：支撑 5 万存量与早高峰并发创建/唤醒请求的高可用部署。
+  replicas: 3
   # 滚动更新时先起新 Pod 并通过 readiness（缓存同步）后再摘旧 Pod，避免出现
   # 没有任何可用端点的窗口。
   strategy:
@@ -81,6 +80,8 @@ spec:
         env:
         - name: PORT
           value: "3000"
+        - name: GOMEMLIMIT
+          value: "3200MiB"
         - name: WORKSPACE_DOMAIN
           value: "bocomcode"
         - name: WORKSPACE_BASE_URL
@@ -110,14 +111,12 @@ spec:
           failureThreshold: 3
         resources:
           requests:
-            cpu: 200m
-            memory: 256Mi
-          # 压测时进程要承接数百条并发的创建/唤醒长轮询，并维护全量 Workspace 的
-          # informer 视图。512Mi 在高并发下会被 OOMKilled（表现为批量 502），这里
-          # 放宽到 1Gi；CPU 上限同步放宽，避免 JSON 编码与探活被严重限流。
-          limits:
-            cpu: "2"
+            cpu: 500m
             memory: 1Gi
+          # 5 万存量与高并发下维护全量 Informer 视图并承接并发唤醒/批量重启。
+          limits:
+            cpu: "4"
+            memory: 4Gi
 ---
 # 驱逐/节点维护时至少保留一个可用副本，避免滚动重启把服务打成单点。
 apiVersion: policy/v1
@@ -232,8 +231,25 @@ rules:
   verbs: ["create"]
 - apiGroups: [""]
   resources: ["configmaps"]
-  resourceNames: ["api-server-batch-restart"]
-  verbs: ["get", "update", "patch"]
+  resourceNames:
+  - "api-server-batch-restart"
+  - "api-server-batch-restart-shard-0"
+  - "api-server-batch-restart-shard-1"
+  - "api-server-batch-restart-shard-2"
+  - "api-server-batch-restart-shard-3"
+  - "api-server-batch-restart-shard-4"
+  - "api-server-batch-restart-shard-5"
+  - "api-server-batch-restart-shard-6"
+  - "api-server-batch-restart-shard-7"
+  - "api-server-batch-restart-shard-8"
+  - "api-server-batch-restart-shard-9"
+  - "api-server-batch-restart-shard-10"
+  - "api-server-batch-restart-shard-11"
+  - "api-server-batch-restart-shard-12"
+  - "api-server-batch-restart-shard-13"
+  - "api-server-batch-restart-shard-14"
+  - "api-server-batch-restart-shard-15"
+  verbs: ["get", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

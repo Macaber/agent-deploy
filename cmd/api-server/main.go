@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -78,31 +79,7 @@ func main() {
 		log.Fatalf("Failed to create K8s client: %v", err)
 	}
 
-	http.HandleFunc("/", serveHome)
-	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-	})
-	// Readiness: /healthz only reports OK once the informer cache has synced.
-	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		if !workspaceCache.isReady() {
-			http.Error(w, "workspace informer cache not synced", http.StatusServiceUnavailable)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-	})
-	http.HandleFunc("/api/login", loginHandler)
-	http.HandleFunc("/api/logout", logoutHandler)
-	http.HandleFunc("/api/auth/check", authCheckHandler)
-	http.HandleFunc("/api/egress/config", egressConfigHandler(k8sClient))
-	http.HandleFunc("/api/egress/status", egressStatusHandler(k8sClient))
-	// The workspace APIs are intentionally public and do not require the
-	// session cookie issued by /api/login.
-	http.HandleFunc("/api/workspaces", workspaceRouter(k8sClient, workspaceCache))
-	http.HandleFunc("/api/workspaces/stop", stopWorkspaceHandler(k8sClient))
-	http.HandleFunc("/api/workspaces/wakeup", wakeupWorkspaceHandler(k8sClient, workspaceCache))
-	http.HandleFunc("/api/workspaces/batch-restart", batchRestartHandler(ctx, k8sClient, workspaceCache))
+	mux := buildAPIMux(ctx, k8sClient, workspaceCache)
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -110,7 +87,8 @@ func main() {
 	}
 
 	srv := &http.Server{
-		Addr: ":" + port,
+		Addr:    ":" + port,
+		Handler: gzipMiddleware(mux),
 		// Keep long create/wakeup polls (up to WORKSPACE_POLL_TIMEOUT) safe
 		// while bounding slowloris-style header attacks and idle connections.
 		ReadHeaderTimeout: 10 * time.Second,
@@ -177,6 +155,41 @@ type workspaceRequest struct {
 	ConfigMapVolumeMounts []aiv1alpha1.ConfigMapVolumeMount      `json:"configMapVolumeMounts,omitempty"`
 	InitContainers        []aiv1alpha1.InitContainerSpec         `json:"initContainers,omitempty"`
 	NetworkPolicy         *aiv1alpha1.WorkspaceNetworkPolicySpec `json:"networkPolicy,omitempty"`
+	Async                 bool                                   `json:"async,omitempty"`
+}
+
+func buildAPIMux(ctx context.Context, k8sClient client.Client, workspaceCache *workspaceCache) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", serveHome)
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	// Readiness: /healthz only reports OK once the informer cache has synced.
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if !workspaceCache.isReady() {
+			http.Error(w, "workspace informer cache not synced", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/api/login", loginHandler)
+	mux.HandleFunc("/api/logout", logoutHandler)
+	mux.HandleFunc("/api/auth/check", authCheckHandler)
+	mux.HandleFunc("/api/egress/config", egressConfigHandler(k8sClient))
+	mux.HandleFunc("/api/egress/status", egressStatusHandler(k8sClient))
+	// The workspace APIs are intentionally public and do not require the
+	// session cookie issued by /api/login.
+	mux.HandleFunc("/api/workspaces", workspaceRouter(k8sClient, workspaceCache))
+	mux.HandleFunc("/api/workspaces/stats", workspaceStatsHandler(workspaceCache))
+	mux.HandleFunc("/api/workspaces/status", workspaceStatusHandler(k8sClient, workspaceCache))
+	mux.HandleFunc("/api/workspaces/events", workspaceEventsHandler(workspaceCache))
+	mux.HandleFunc("/api/workspaces/export-oa", exportOAHandler(workspaceCache))
+	mux.HandleFunc("/api/workspaces/stop", stopWorkspaceHandler(k8sClient))
+	mux.HandleFunc("/api/workspaces/wakeup", wakeupWorkspaceHandler(k8sClient, workspaceCache))
+	mux.HandleFunc("/api/workspaces/batch-restart", batchRestartHandler(ctx, k8sClient, workspaceCache))
+	return mux
 }
 
 // workspaceItem is the JSON response type for listing workspaces.
@@ -219,7 +232,7 @@ func getOAFromWorkspace(ws *aiv1alpha1.Workspace) string {
 // workspaceRouter dispatches /api/workspaces requests to the appropriate handler by HTTP method.
 func workspaceRouter(c client.Client, wc *workspaceCache) http.HandlerFunc {
 	listHandler := listWorkspacesHandler(wc)
-	getHandler := getWorkspaceHandler(c)
+	getHandler := getWorkspaceHandlerWithCache(c, wc)
 	createHandler := createOrUpdateWorkspaceHandler(c, wc)
 
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -335,6 +348,12 @@ func listWorkspacesHandler(wc *workspaceCache) http.HandlerFunc {
 		namespace := q.Get("namespace")
 		owner := strings.TrimSpace(q.Get("owner"))
 		oa := strings.TrimSpace(q.Get("oa"))
+		filter := q.Get("filter")
+		if filter == "" {
+			filter = q.Get("phase")
+		}
+		filter = normalizePhaseFilter(filter)
+		search := strings.TrimSpace(q.Get("search"))
 
 		page, pageSize, paginated, err := parsePagination(q)
 		if err != nil {
@@ -347,18 +366,16 @@ func listWorkspacesHandler(wc *workspaceCache) http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 
 		// Legacy hot path: no pagination params and no filters — serve the
-		// pre-encoded bare array (portal UI contract) in a single Write. This is
-		// checked before matchOffsets so the hottest request allocates nothing:
-		// computing the offsets first would allocate a full int32 slice (4 bytes
-		// per Workspace) on every request just to throw it away.
-		if !paginated && namespace == "" && owner == "" && oa == "" && snap.allJSON != nil {
-			_, _ = w.Write(snap.allJSON)
-			return
+		// lazily-encoded bare array (portal UI contract) in a single Write.
+		if !paginated && isAllNamespaceSentinel(namespace) && owner == "" && oa == "" && filter == "" && search == "" {
+			if b := snap.legacyAllJSON(); b != nil {
+				_, _ = w.Write(b)
+				return
+			}
 		}
 
-		offsets := snap.matchOffsets(namespace, owner, oa)
-
 		if !paginated {
+			offsets := snap.matchOffsetsFiltered(namespace, owner, oa, filter, search)
 			items := make([]workspaceItem, 0, len(offsets))
 			for _, i := range offsets {
 				items = append(items, snap.all[i])
@@ -367,17 +384,7 @@ func listWorkspacesHandler(wc *workspaceCache) http.HandlerFunc {
 			return
 		}
 
-		total := len(offsets)
-		start := (page - 1) * pageSize
-		items := []workspaceItem{}
-		if start < total {
-			end := min(start+pageSize, total)
-			items = make([]workspaceItem, 0, end-start)
-			for _, i := range offsets[start:end] {
-				items = append(items, snap.all[i])
-			}
-		}
-
+		items, total := snap.queryPage(namespace, owner, oa, filter, search, page, pageSize)
 		_ = json.NewEncoder(w).Encode(workspaceListResponse{
 			Items:      items,
 			Total:      total,
@@ -388,15 +395,124 @@ func listWorkspacesHandler(wc *workspaceCache) http.HandlerFunc {
 	}
 }
 
+// workspaceStatsHandler handles GET /api/workspaces/stats?namespace=... in O(1).
+func workspaceStatsHandler(wc *workspaceCache) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		namespace := r.URL.Query().Get("namespace")
+		stats := wc.snapshot().statsFor(namespace)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(stats)
+	}
+}
+
+func csvEscapeField(v string) string {
+	if strings.ContainsAny(v, "\",\r\n") {
+		return `"` + strings.ReplaceAll(v, `"`, `""`) + `"`
+	}
+	return v
+}
+
+// exportOAHandler handles GET /api/workspaces/export-oa — streams CSV of all
+// matching workspaces that have a non-empty OA binding.
+func exportOAHandler(wc *workspaceCache) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		q := r.URL.Query()
+		namespace := q.Get("namespace")
+		filter := q.Get("filter")
+		if filter == "" {
+			filter = q.Get("phase")
+		}
+		filter = normalizePhaseFilter(filter)
+		search := strings.TrimSpace(q.Get("search"))
+
+		snap := wc.snapshot()
+		offsets := snap.matchOffsetsFiltered(namespace, "", "", filter, search)
+
+		var buf bytes.Buffer
+		count := 0
+		for _, idx := range offsets {
+			it := &snap.all[idx]
+			oa := strings.TrimSpace(it.OA)
+			if oa == "" {
+				continue
+			}
+			if count == 0 {
+				// UTF-8 BOM + header matching Portal's existing CSV format.
+				buf.WriteString("\ufeff用户ID,OA\r\n")
+			}
+			buf.WriteString(csvEscapeField(it.UserID))
+			buf.WriteByte(',')
+			buf.WriteString(csvEscapeField(oa))
+			buf.WriteString("\r\n")
+			count++
+		}
+
+		w.Header().Set("X-Export-Count", strconv.Itoa(count))
+		if count == 0 {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="workspace-oa.csv"`)
+		_, _ = w.Write(buf.Bytes())
+	}
+}
+
+func writeWorkspaceSummaryFromItem(w http.ResponseWriter, item workspaceItem) {
+	resp := map[string]any{
+		"exists": true,
+		"phase":  item.Phase,
+		"url":    item.URL,
+		"oa":     item.OA,
+	}
+	if item.StartedAt != nil {
+		resp["startedAt"] = item.StartedAt
+	}
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
 // getWorkspaceHandler handles GET /api/workspaces?userId=xxx — queries a single workspace's status.
 func getWorkspaceHandler(c client.Client) http.HandlerFunc {
+	return getWorkspaceHandlerWithCache(c, nil)
+}
+
+// getWorkspaceHandlerWithCache serves summary-only queries directly from
+// workspaceCache when synced, and falls back to K8s Get when full spec is needed.
+func getWorkspaceHandlerWithCache(c client.Client, wc *workspaceCache) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		userID := r.URL.Query().Get("userId")
+		q := r.URL.Query()
+		userID := q.Get("userId")
 		ctx := r.Context()
 		wsName := sanitizeK8sName(fmt.Sprintf("ws-%s", userID))
-		namespace := r.URL.Query().Get("namespace")
+		namespace := q.Get("namespace")
 		if namespace == "" {
 			namespace = "default"
+		}
+
+		summaryOnly := q.Get("summary") == "true" || q.Get("includeSpec") == "false" || q.Get("fields") == "summary"
+		if summaryOnly && wc != nil && wc.isReady() {
+			w.Header().Set("Content-Type", "application/json")
+			item, ok := wc.get(namespace, wsName)
+			if !ok {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"exists": false,
+					"phase":  "",
+					"url":    "",
+				})
+				return
+			}
+			writeWorkspaceSummaryFromItem(w, item)
+			return
 		}
 
 		ws := &aiv1alpha1.Workspace{}
@@ -417,15 +533,185 @@ func getWorkspaceHandler(c client.Client) http.HandlerFunc {
 
 		url := getWorkspaceURL(userID, wsName, ws.Status.Endpoint)
 		oa := getOAFromWorkspace(ws)
-		json.NewEncoder(w).Encode(map[string]any{
-			"exists":    true,
-			"phase":     ws.Status.Phase,
-			"url":       url,
-			"oa":        oa,
-			"startedAt": ws.Status.StartedAt,
-			"spec":      ws.Spec,
-		})
+		resp := map[string]any{
+			"exists": true,
+			"phase":  ws.Status.Phase,
+			"url":    url,
+			"oa":     oa,
+			"spec":   ws.Spec,
+		}
+		if ws.Status.StartedAt != nil {
+			resp["startedAt"] = ws.Status.StartedAt
+		}
+		json.NewEncoder(w).Encode(resp)
 	}
+}
+
+// workspaceStatusHandler handles GET /api/workspaces/status?userId=...&namespace=...
+// directly from the local informer cache with zero APIServer overhead when synced.
+func workspaceStatusHandler(c client.Client, wc *workspaceCache) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		q := r.URL.Query()
+		userID := strings.TrimSpace(q.Get("userId"))
+		if userID == "" {
+			http.Error(w, "Missing required parameter: userId", http.StatusBadRequest)
+			return
+		}
+		namespace := q.Get("namespace")
+		if namespace == "" {
+			namespace = "default"
+		}
+		wsName := sanitizeK8sName(fmt.Sprintf("ws-%s", userID))
+
+		w.Header().Set("Content-Type", "application/json")
+		if wc != nil && wc.isReady() {
+			item, ok := wc.get(namespace, wsName)
+			if !ok {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"exists": false,
+					"phase":  "",
+					"url":    "",
+				})
+				return
+			}
+			writeWorkspaceSummaryFromItem(w, item)
+			return
+		}
+
+		ws := &aiv1alpha1.Workspace{}
+		if err := c.Get(r.Context(), types.NamespacedName{Namespace: namespace, Name: wsName}, ws); err != nil {
+			if apierrors.IsNotFound(err) {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"exists": false,
+					"phase":  "",
+					"url":    "",
+				})
+				return
+			}
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		resp := map[string]any{
+			"exists": true,
+			"phase":  ws.Status.Phase,
+			"url":    getWorkspaceURL(userID, wsName, ws.Status.Endpoint),
+			"oa":     getOAFromWorkspace(ws),
+		}
+		if ws.Status.StartedAt != nil {
+			resp["startedAt"] = ws.Status.StartedAt
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}
+}
+
+// workspaceEventsHandler streams single-workspace status changes over SSE from
+// workspaceCache with zero K8s APIServer polling.
+func workspaceEventsHandler(wc *workspaceCache) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		q := r.URL.Query()
+		userID := strings.TrimSpace(q.Get("userId"))
+		if userID == "" {
+			http.Error(w, "Missing required parameter: userId", http.StatusBadRequest)
+			return
+		}
+		namespace := q.Get("namespace")
+		if namespace == "" {
+			namespace = "default"
+		}
+		wsName := sanitizeK8sName(fmt.Sprintf("ws-%s", userID))
+		closeOnTerminal := q.Get("closeOnTerminal") == "true" || q.Get("closeOnTerminal") == "1"
+
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+
+		ch, unsub := wc.subscribe(namespace, wsName)
+		defer unsub()
+
+		emit := func(item workspaceItem, exists bool) {
+			payload := map[string]any{
+				"exists":    exists,
+				"name":      wsName,
+				"namespace": namespace,
+				"phase":     "",
+				"url":       "",
+			}
+			if exists {
+				payload["phase"] = item.Phase
+				payload["url"] = item.URL
+				if item.StartedAt != nil {
+					payload["startedAt"] = item.StartedAt
+				}
+			}
+			b, _ := json.Marshal(payload)
+			_, _ = fmt.Fprintf(w, "event: status\ndata: %s\n\n", b)
+			flusher.Flush()
+		}
+
+		initial, exists := wc.get(namespace, wsName)
+		emit(initial, exists)
+		if closeOnTerminal && exists && (initial.Phase == string(aiv1alpha1.WorkspaceRunning) || initial.Phase == string(aiv1alpha1.WorkspaceFailed)) {
+			return
+		}
+
+		keepalive := time.NewTicker(15 * time.Second)
+		defer keepalive.Stop()
+
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case ev := <-ch:
+				emit(ev.Item, !ev.Deleted)
+				if closeOnTerminal && !ev.Deleted && (ev.Item.Phase == string(aiv1alpha1.WorkspaceRunning) || ev.Item.Phase == string(aiv1alpha1.WorkspaceFailed)) {
+					return
+				}
+			case <-keepalive.C:
+				_, _ = io.WriteString(w, ": keepalive\n\n")
+				flusher.Flush()
+			}
+		}
+	}
+}
+
+func isAsyncRequest(r *http.Request, bodyAsync bool) bool {
+	if bodyAsync {
+		return true
+	}
+	v := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("async")))
+	return v == "true" || v == "1"
+}
+
+func writeAsyncAccepted(w http.ResponseWriter, userID, wsName, namespace, phase, endpoint string) {
+	if phase == "" {
+		phase = string(aiv1alpha1.WorkspacePending)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"name":      wsName,
+		"namespace": namespace,
+		"phase":     phase,
+		"url":       getWorkspaceURL(userID, wsName, endpoint),
+		"async":     true,
+	})
 }
 
 // createOrUpdateWorkspaceHandler handles POST /api/workspaces — creates a new workspace or updates an existing one.
@@ -450,6 +736,7 @@ func createOrUpdateWorkspaceHandler(c client.Client, wc *workspaceCache) http.Ha
 
 		ws := &aiv1alpha1.Workspace{}
 		err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: wsName}, ws)
+		created := false
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				if err := createNewWorkspace(ctx, c, &req, wsName, namespace, req.UserID); err != nil {
@@ -457,6 +744,7 @@ func createOrUpdateWorkspaceHandler(c client.Client, wc *workspaceCache) http.Ha
 					http.Error(w, err.Error(), http.StatusInternalServerError)
 					return
 				}
+				created = true
 				log.Printf("Successfully created Workspace resource: %s", wsName)
 			} else {
 				log.Printf("Failed to fetch Workspace: %v", err)
@@ -469,6 +757,17 @@ func createOrUpdateWorkspaceHandler(c client.Client, wc *workspaceCache) http.Ha
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
+		}
+
+		if isAsyncRequest(r, req.Async) {
+			phase := string(ws.Status.Phase)
+			endpoint := ws.Status.Endpoint
+			if created {
+				phase = string(aiv1alpha1.WorkspacePending)
+				endpoint = ""
+			}
+			writeAsyncAccepted(w, req.UserID, wsName, namespace, phase, endpoint)
+			return
 		}
 
 		// Poll until Workspace status.phase is Running or Failed
@@ -548,11 +847,20 @@ func isSliceDifferent[T any](current []T, req []T) bool {
 
 // updateExistingWorkspace applies spec changes and resets LastActiveTime to resume a workspace.
 func updateExistingWorkspace(ctx context.Context, c client.Client, ws *aiv1alpha1.Workspace, req *workspaceRequest, wsName, namespace string) error {
+	attempt := 0
+	var latestWs *aiv1alpha1.Workspace
+
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		currentWs := &aiv1alpha1.Workspace{}
-		if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: wsName}, currentWs); err != nil {
-			return err
+		var currentWs *aiv1alpha1.Workspace
+		if attempt == 0 && ws != nil && ws.ResourceVersion != "" {
+			currentWs = ws.DeepCopy()
+		} else {
+			currentWs = &aiv1alpha1.Workspace{}
+			if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: wsName}, currentWs); err != nil {
+				return err
+			}
 		}
+		attempt++
 
 		needsUpdate := false
 		if currentWs.Spec.Stopped {
@@ -655,6 +963,7 @@ func updateExistingWorkspace(ctx context.Context, c client.Client, ws *aiv1alpha
 			}
 			log.Printf("Updated existing Workspace spec: %s", wsName)
 		}
+		latestWs = currentWs
 		return nil
 	})
 	if err != nil {
@@ -663,16 +972,30 @@ func updateExistingWorkspace(ctx context.Context, c client.Client, ws *aiv1alpha
 
 	// Always update LastActiveTime to now when the user starts/resumes the workspace,
 	// which wakes it up from Sleeping state.
+	statusAttempt := 0
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		currentWs := &aiv1alpha1.Workspace{}
-		if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: wsName}, currentWs); err != nil {
+		var currentWs *aiv1alpha1.Workspace
+		if statusAttempt == 0 && latestWs != nil {
+			currentWs = latestWs
+		} else {
+			currentWs = &aiv1alpha1.Workspace{}
+			if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: wsName}, currentWs); err != nil {
+				return err
+			}
+		}
+		statusAttempt++
+		currentWs.Status.LastActiveTime = &metav1.Time{Time: time.Now()}
+		if err := c.Status().Update(ctx, currentWs); err != nil {
 			return err
 		}
-		currentWs.Status.LastActiveTime = &metav1.Time{Time: time.Now()}
-		return c.Status().Update(ctx, currentWs)
+		latestWs = currentWs
+		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("failed to update Workspace lastActiveTime: %w", err)
+	}
+	if ws != nil && latestWs != nil {
+		*ws = *latestWs
 	}
 	log.Printf("Updated Workspace lastActiveTime: %s", wsName)
 	return nil
@@ -719,9 +1042,9 @@ func pollWorkspaceRunning(ctx context.Context, c client.Client, wc *workspaceCac
 		select {
 		case <-timeout:
 			// The informer view can lag behind the API server (watch reconnect, slow
-			// event delivery). Confirm with a direct read before reporting a timeout so
-			// a stale cache never turns a healthy workspace into a 504.
-			if currentWs, err := loadWorkspaceForPoll(ctx, c, wc, namespace, wsName); err == nil {
+			// event delivery). Confirm with a direct read (wc = nil) before reporting
+			// a timeout so a stale cache never turns a healthy workspace into a 504.
+			if currentWs, err := loadWorkspaceForPoll(ctx, c, nil, namespace, wsName); err == nil {
 				if writeRunningResult(ctx, w, currentWs, userID, wsName) {
 					return
 				}
@@ -872,8 +1195,17 @@ func probeWorkspaceViaIngress(ctx context.Context, userID, wsName string, ws *ai
 	return doSingleProbe(ctx, probeURL, cookieHeader, userID)
 }
 
+func newProbeTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConns = 500
+	t.MaxIdleConnsPerHost = 200
+	t.IdleConnTimeout = 90 * time.Second
+	return t
+}
+
 var probeHTTPClient = &http.Client{
-	Timeout: 2 * time.Second,
+	Timeout:   2 * time.Second,
+	Transport: newProbeTransport(),
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		return http.ErrUseLastResponse
 	},
@@ -898,7 +1230,10 @@ func doSingleProbe(ctx context.Context, probeURL, cookieHeader, userID string) b
 		log.Printf("Workspace: ws-%s Ingress probe to %s failed (network/connect): %v", userID, probeURL, err)
 		return false
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
 		log.Printf("Workspace: ws-%s Ingress probe to %s succeeded (status: %d)", userID, probeURL, resp.StatusCode)
@@ -968,6 +1303,7 @@ func wakeupWorkspaceHandler(c client.Client, wc *workspaceCache) http.HandlerFun
 		var req struct {
 			UserID    string `json:"userId"`
 			Namespace string `json:"namespace,omitempty"`
+			Async     bool   `json:"async,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.UserID == "" {
 			http.Error(w, "Invalid request body", http.StatusBadRequest)
@@ -981,7 +1317,8 @@ func wakeupWorkspaceHandler(c client.Client, wc *workspaceCache) http.HandlerFun
 		}
 		wsName := sanitizeK8sName(fmt.Sprintf("ws-%s", req.UserID))
 
-		// Update stopped to false if it was manually stopped
+		var latestWs *aiv1alpha1.Workspace
+		// Update stopped to false if it was manually stopped, reusing the fetched object for status update.
 		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			ws := &aiv1alpha1.Workspace{}
 			if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: wsName}, ws); err != nil {
@@ -989,8 +1326,11 @@ func wakeupWorkspaceHandler(c client.Client, wc *workspaceCache) http.HandlerFun
 			}
 			if ws.Spec.Stopped {
 				ws.Spec.Stopped = false
-				return c.Update(ctx, ws)
+				if err := c.Update(ctx, ws); err != nil {
+					return err
+				}
 			}
+			latestWs = ws
 			return nil
 		})
 		if err != nil {
@@ -1004,13 +1344,24 @@ func wakeupWorkspaceHandler(c client.Client, wc *workspaceCache) http.HandlerFun
 		}
 
 		// Always update LastActiveTime to now when waking it up from Sleeping state
+		statusAttempt := 0
 		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			ws := &aiv1alpha1.Workspace{}
-			if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: wsName}, ws); err != nil {
+			var ws *aiv1alpha1.Workspace
+			if statusAttempt == 0 && latestWs != nil {
+				ws = latestWs
+			} else {
+				ws = &aiv1alpha1.Workspace{}
+				if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: wsName}, ws); err != nil {
+					return err
+				}
+			}
+			statusAttempt++
+			ws.Status.LastActiveTime = &metav1.Time{Time: time.Now()}
+			if err := c.Status().Update(ctx, ws); err != nil {
 				return err
 			}
-			ws.Status.LastActiveTime = &metav1.Time{Time: time.Now()}
-			return c.Status().Update(ctx, ws)
+			latestWs = ws
+			return nil
 		})
 		if err != nil {
 			log.Printf("Failed to update Workspace lastActiveTime in wakeup: %v", err)
@@ -1018,6 +1369,17 @@ func wakeupWorkspaceHandler(c client.Client, wc *workspaceCache) http.HandlerFun
 			return
 		}
 		log.Printf("Successfully woke up Workspace lastActiveTime: %s", wsName)
+
+		if isAsyncRequest(r, req.Async) {
+			phase := ""
+			endpoint := ""
+			if latestWs != nil {
+				phase = string(latestWs.Status.Phase)
+				endpoint = latestWs.Status.Endpoint
+			}
+			writeAsyncAccepted(w, req.UserID, wsName, namespace, phase, endpoint)
+			return
+		}
 
 		// Poll until Workspace status.phase is Running or Failed
 		pollWorkspaceRunning(ctx, c, wc, w, req.UserID, wsName, namespace, "Workspace wakeup timed out")

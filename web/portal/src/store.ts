@@ -10,6 +10,7 @@ import type {
   Toast,
   ToastTone,
   WorkspaceItem,
+  WorkspaceStats,
 } from '@/types';
 import { api } from '@/lib/api';
 import {
@@ -35,6 +36,11 @@ interface FieldErrors {
 
 interface DirectoryState {
   items: WorkspaceItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  stats: WorkspaceStats;
   namespace: string;
   search: string;
   filter: DirectoryFilter;
@@ -104,6 +110,7 @@ interface AppState {
   setDirectoryNamespace: (namespace: string) => void;
   setDirectorySearch: (search: string) => void;
   setDirectoryFilter: (filter: DirectoryFilter) => void;
+  setDirectoryPage: (page: number) => void;
   fetchDirectory: (silent?: boolean) => Promise<void>;
 
   checkTarget: () => Promise<void>;
@@ -239,6 +246,11 @@ export const useApp = create<AppState>((set, get) => ({
 
   directory: {
     items: [],
+    total: 0,
+    page: 1,
+    pageSize: 50,
+    totalPages: 0,
+    stats: { running: 0, idle: 0, failed: 0, total: 0 },
     namespace: 'bocomwork',
     search: '',
     filter: 'all',
@@ -426,15 +438,19 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   setDirectoryNamespace: (namespace) => {
-    set((state) => ({ directory: { ...state.directory, namespace } }));
+    set((state) => ({ directory: { ...state.directory, namespace, page: 1 } }));
   },
 
   setDirectorySearch: (search) => {
-    set((state) => ({ directory: { ...state.directory, search } }));
+    set((state) => ({ directory: { ...state.directory, search, page: 1 } }));
   },
 
   setDirectoryFilter: (filter) => {
-    set((state) => ({ directory: { ...state.directory, filter } }));
+    set((state) => ({ directory: { ...state.directory, filter, page: 1 } }));
+  },
+
+  setDirectoryPage: (page) => {
+    set((state) => ({ directory: { ...state.directory, page: Math.max(1, page) } }));
   },
 
   fetchDirectory: async (silent = false) => {
@@ -443,12 +459,39 @@ export const useApp = create<AppState>((set, get) => ({
     const seq = ++directorySeq;
     set((state) => ({ directory: { ...state.directory, loading: true, error: '' } }));
     try {
-      const items = await api.list(namespace);
+      const [listResp, stats] = await Promise.all([
+        api.list({
+          namespace,
+          page: current.page,
+          pageSize: current.pageSize,
+          filter: current.filter,
+          search: current.search,
+        }),
+        api.stats(namespace),
+      ]);
       if (seq !== directorySeq) return;
+      if (listResp.totalPages > 0 && current.page > listResp.totalPages) {
+        set((state) => ({
+          directory: {
+            ...state.directory,
+            page: listResp.totalPages,
+            total: listResp.total,
+            totalPages: listResp.totalPages,
+            stats,
+          },
+        }));
+        void get().fetchDirectory(silent);
+        return;
+      }
       set((state) => ({
         directory: {
           ...state.directory,
-          items: Array.isArray(items) ? items : [],
+          items: Array.isArray(listResp.items) ? listResp.items : [],
+          total: listResp.total ?? 0,
+          page: listResp.page ?? current.page,
+          pageSize: listResp.pageSize ?? current.pageSize,
+          totalPages: listResp.totalPages ?? 0,
+          stats: stats ?? { running: 0, idle: 0, failed: 0, total: 0 },
           loading: false,
           error: '',
           lastUpdated: Date.now(),
@@ -487,7 +530,7 @@ export const useApp = create<AppState>((set, get) => ({
       };
     });
     try {
-      const detail = await api.detail(userId.trim(), namespace.trim() || 'bocomwork');
+      const detail = await api.status(userId.trim(), namespace.trim() || 'bocomwork');
       if (seq !== targetSeq) return;
       set({
         target: {
@@ -681,7 +724,15 @@ export const useApp = create<AppState>((set, get) => ({
           loginOpen: state.auth.authEnabled,
           loginError: '',
         },
-        directory: { ...state.directory, items: [], initialized: false },
+        directory: {
+          ...state.directory,
+          items: [],
+          total: 0,
+          page: 1,
+          totalPages: 0,
+          stats: { running: 0, idle: 0, failed: 0, total: 0 },
+          initialized: false,
+        },
       }));
       get().pushToast('info', '已退出登录');
       set({ tab: 'directory' });

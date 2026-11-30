@@ -1,4 +1,9 @@
-import type { WorkspaceDetail, WorkspaceItem } from '@/types';
+import type {
+  DirectoryFilter,
+  WorkspaceDetail,
+  WorkspaceListResponse,
+  WorkspaceStats,
+} from '@/types';
 
 /** Resolve an API path relative to the path the portal is served from. */
 export function apiUrl(path: string): string {
@@ -73,8 +78,63 @@ export const api = {
       body: JSON.stringify({ username, password }),
     }),
   logout: () => request<unknown>('api/logout', { method: 'POST' }),
-  list: (namespace: string) =>
-    request<WorkspaceItem[]>(`api/workspaces?namespace=${encodeURIComponent(namespace)}`),
+  list: (params: {
+    namespace: string;
+    page: number;
+    pageSize: number;
+    filter: DirectoryFilter;
+    search: string;
+  }) => {
+    const query = new URLSearchParams({
+      namespace: params.namespace,
+      page: String(params.page),
+      pageSize: String(params.pageSize),
+    });
+    if (params.filter && params.filter !== 'all') {
+      query.set('filter', params.filter);
+    }
+    const q = params.search.trim();
+    if (q) {
+      query.set('search', q);
+    }
+    return request<WorkspaceListResponse>(`api/workspaces?${query.toString()}`);
+  },
+  stats: (namespace: string) =>
+    request<WorkspaceStats>(`api/workspaces/stats?namespace=${encodeURIComponent(namespace)}`),
+  status: (userId: string, namespace: string) =>
+    request<WorkspaceDetail>(
+      `api/workspaces?userId=${encodeURIComponent(userId)}&namespace=${encodeURIComponent(namespace)}&summary=true`,
+    ),
+  exportOa: async (params: {
+    namespace: string;
+    filter: DirectoryFilter;
+    search: string;
+  }): Promise<{ count: number; content: string }> => {
+    const query = new URLSearchParams({ namespace: params.namespace });
+    if (params.filter && params.filter !== 'all') {
+      query.set('filter', params.filter);
+    }
+    const q = params.search.trim();
+    if (q) {
+      query.set('search', q);
+    }
+    const response = await fetch(apiUrl(`api/workspaces/export-oa?${query.toString()}`), {
+      credentials: 'same-origin',
+    });
+    if (!response.ok) {
+      if (response.status === 401) {
+        window.dispatchEvent(new CustomEvent('bw:unauthorized'));
+      }
+      throw new Error(await cleanError(response, '导出失败'));
+    }
+    if (response.status === 204) {
+      return { count: 0, content: '' };
+    }
+    const content = await response.text();
+    const headerCount = Number(response.headers.get('X-Export-Count') || '0');
+    const count = Number.isFinite(headerCount) && headerCount > 0 ? headerCount : Math.max(0, content.split(/\r?\n/).filter(Boolean).length - 1);
+    return { count, content };
+  },
   detail: (userId: string, namespace: string) =>
     request<WorkspaceDetail>(
       `api/workspaces?userId=${encodeURIComponent(userId)}&namespace=${encodeURIComponent(namespace)}`,

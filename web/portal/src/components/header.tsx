@@ -9,9 +9,7 @@ export function Header() {
   const toggleTheme = useApp((state) => state.toggleTheme);
   const setTab = useApp((state) => state.setTab);
   const setDirectoryFilter = useApp((state) => state.setDirectoryFilter);
-  const running = useApp(
-    (state) => state.directory.items.filter((item) => (item.phase || '').toLowerCase() === 'running').length,
-  );
+  const running = useApp((state) => state.directory.stats.running);
   const auth = useApp((state) => state.auth);
   const askConfirm = useApp((state) => state.askConfirm);
   const logout = useApp((state) => state.logout);

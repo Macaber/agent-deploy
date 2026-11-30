@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Activity,
   ChevronLeft,
@@ -20,6 +19,7 @@ import {
   Square,
   X,
 } from 'lucide-react';
+import { api } from '@/lib/api';
 import { useApp } from '@/store';
 import type { DirectoryFilter, WorkspaceItem } from '@/types';
 import { buttonVariants } from '@/components/ui/button';
@@ -44,10 +44,9 @@ import {
   StaggerContainer,
   StaggerItem,
 } from '@/components/ui/motion';
-import { cn, downloadText, formatDateTime, formatDuration, formatTime, initials, safeExternalUrl, toCsv } from '@/lib/utils';
+import { RunningDuration } from '@/components/directory/running-duration';
+import { cn, downloadText, formatDateTime, formatTime, initials, safeExternalUrl } from '@/lib/utils';
 import { useMediaQuery } from '@/lib/use-media-query';
-
-const PAGE_SIZE = 50;
 
 const FILTERS: Array<{ value: DirectoryFilter; label: string }> = [
   { value: 'all', label: '全部' },
@@ -56,20 +55,13 @@ const FILTERS: Array<{ value: DirectoryFilter; label: string }> = [
   { value: 'failed', label: '异常' },
 ];
 
-function matchesFilter(item: WorkspaceItem, filter: DirectoryFilter): boolean {
-  const phase = (item.phase || '').toLowerCase();
-  if (filter === 'running') return phase === 'running';
-  if (filter === 'idle') return phase === 'sleeping' || phase === 'stopped';
-  if (filter === 'failed') return phase === 'failed';
-  return true;
-}
-
 export function DirectoryView() {
   const directory = useApp((state) => state.directory);
   const fetchDirectory = useApp((state) => state.fetchDirectory);
   const setNamespace = useApp((state) => state.setDirectoryNamespace);
   const setSearch = useApp((state) => state.setDirectorySearch);
   const setFilter = useApp((state) => state.setDirectoryFilter);
+  const setPage = useApp((state) => state.setDirectoryPage);
   const setTab = useApp((state) => state.setTab);
   const operation = useApp((state) => state.operation);
   const auth = useApp((state) => state.auth);
@@ -80,15 +72,10 @@ export function DirectoryView() {
   const pushToast = useApp((state) => state.pushToast);
   const searchRef = useRef<HTMLInputElement>(null);
   const isDesktop = useMediaQuery('(min-width: 1024px)');
-  const [page, setPage] = useState(1);
-  const [now, setNow] = useState(() => Date.now());
+  const [exporting, setExporting] = useState(false);
 
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setNow(Date.now());
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+  const lastQueryKeyRef = useRef<string | null>(null);
+  const lastSearchRef = useRef<string>(directory.search);
 
   useEffect(() => {
     if (auth.checking || !auth.authenticated || auth.loginOpen) return;
@@ -99,6 +86,30 @@ export function DirectoryView() {
     }, 30_000);
     return () => window.clearInterval(timer);
   }, [auth.authenticated, auth.checking, auth.loginOpen, fetchDirectory]);
+
+  // Trigger immediate server fetch when filter or page changes (skip initial mount).
+  useEffect(() => {
+    if (auth.checking || !auth.authenticated || auth.loginOpen) return;
+    const key = `${directory.filter}|${directory.page}`;
+    if (lastQueryKeyRef.current === null) {
+      lastQueryKeyRef.current = key;
+      return;
+    }
+    if (lastQueryKeyRef.current === key) return;
+    lastQueryKeyRef.current = key;
+    void fetchDirectory(true);
+  }, [auth.authenticated, auth.checking, auth.loginOpen, directory.filter, directory.page, fetchDirectory]);
+
+  // Debounce server-side keyword search by 250ms.
+  useEffect(() => {
+    if (auth.checking || !auth.authenticated || auth.loginOpen) return;
+    if (lastSearchRef.current === directory.search) return;
+    const timer = window.setTimeout(() => {
+      lastSearchRef.current = directory.search;
+      void fetchDirectory(true);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [auth.authenticated, auth.checking, auth.loginOpen, directory.search, fetchDirectory]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -116,31 +127,11 @@ export function DirectoryView() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const stats = useMemo(() => {
-    let running = 0;
-    let idle = 0;
-    let failed = 0;
-    directory.items.forEach((item) => {
-      const phase = (item.phase || '').toLowerCase();
-      if (phase === 'running') running += 1;
-      else if (phase === 'sleeping' || phase === 'stopped') idle += 1;
-      else if (phase === 'failed') failed += 1;
-    });
-    return { running, idle, failed, total: directory.items.length };
-  }, [directory.items]);
-
-  const filtered = useMemo(() => {
-    const query = directory.search.trim().toLowerCase();
-    return directory.items.filter((item) => {
-      if (!matchesFilter(item, directory.filter)) return false;
-      if (!query) return true;
-      return `${item.userId || ''} ${item.oa || ''} ${item.name || ''} ${item.image || ''} ${
-        item.namespace || ''
-      }`
-        .toLowerCase()
-        .includes(query);
-    });
-  }, [directory.items, directory.filter, directory.search]);
+  const stats = directory.stats;
+  const total = directory.total;
+  const totalPages = Math.max(1, directory.totalPages || 1);
+  const safePage = Math.min(directory.page, totalPages);
+  const pageItems = directory.items;
 
   const confirmStop = (item: WorkspaceItem) => {
     askConfirm({
@@ -152,39 +143,36 @@ export function DirectoryView() {
     });
   };
 
-  const exportOa = () => {
-    // Only export users that actually have an OA bound, from the current
-    // filtered view (honours namespace + search + status filter).
-    const rows = filtered
-      .filter((item) => (item.oa || '').trim() !== '')
-      .map((item) => [item.userId || '', (item.oa || '').trim()]);
-    if (rows.length === 0) {
-      pushToast('info', '没有可导出的 OA', '当前列表中没有已绑定 OA 的用户');
-      return;
+  const exportOa = async () => {
+    if (exporting) return;
+    setExporting(true);
+    try {
+      const namespace = directory.namespace.trim() || 'bocomwork';
+      const { count, content } = await api.exportOa({
+        namespace,
+        filter: directory.filter,
+        search: directory.search,
+      });
+      if (count === 0 || !content) {
+        pushToast('info', '没有可导出的 OA', '当前列表中没有已绑定 OA 的用户');
+        return;
+      }
+      const stamp = new Date()
+        .toISOString()
+        .slice(0, 19)
+        .replace(/[:T]/g, '-');
+      downloadText(`workspace-oa-${stamp}.csv`, content);
+      pushToast('success', '已导出 OA 信息', `共 ${count} 个用户`);
+    } catch (error) {
+      pushToast('error', '导出 OA 失败', error instanceof Error ? error.message : '未知错误');
+    } finally {
+      setExporting(false);
     }
-    const stamp = new Date()
-      .toISOString()
-      .slice(0, 19)
-      .replace(/[:T]/g, '-');
-    const content = toCsv(['用户ID', 'OA'], rows);
-    downloadText(`workspace-oa-${stamp}.csv`, content);
-    pushToast('success', '已导出 OA 信息', `共 ${rows.length} 个用户`);
   };
 
-  const initialLoading = !directory.initialized || (directory.loading && directory.items.length === 0);
-  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-  const safePage = Math.min(page, totalPages);
-  const pageItems = filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
-
-  useEffect(() => {
-    setPage(1);
-  }, [directory.search, directory.filter, directory.namespace]);
-
-  useEffect(() => {
-    if (page > totalPages) setPage(totalPages);
-  }, [page, totalPages]);
+  const initialLoading = !directory.initialized || (directory.loading && pageItems.length === 0);
   const isEmpty =
-    directory.initialized && !directory.loading && !directory.error && filtered.length === 0;
+    directory.initialized && !directory.loading && !directory.error && total === 0;
 
   return (
     <div className="directory-page h-full overflow-y-auto overscroll-contain">
@@ -292,13 +280,13 @@ export function DirectoryView() {
               </Button>
               <Button
                 variant="outline"
-                onClick={exportOa}
-                disabled={!directory.initialized || filtered.length === 0}
+                onClick={() => void exportOa()}
+                disabled={!directory.initialized || total === 0 || exporting}
                 className="flex-1 sm:flex-none"
                 title="导出已绑定 OA 的用户为 CSV"
               >
                 <Download className="size-3.5" />
-                导出 OA
+                {exporting ? '导出中…' : '导出 OA'}
               </Button>
               <Button onClick={() => setTab('studio')} className="flex-1 sm:flex-none">
                 <Plus className="size-4" />
@@ -320,9 +308,9 @@ export function DirectoryView() {
         <Card className="directory-list overflow-hidden">
           <div className="flex h-10 items-center justify-between gap-3 border-b border-border px-4 text-[11px] text-muted-foreground">
             <span>
-              共 <span className="font-medium tabular-nums text-foreground">{filtered.length}</span>{' '}
+              共 <span className="font-medium tabular-nums text-foreground">{total}</span>{' '}
               个实例
-              {directory.search && ` · 已筛选`}
+              {(directory.search || directory.filter !== 'all') && ` · 已筛选`}
             </span>
             <span className="flex items-center gap-2">
               {directory.loading ? (
@@ -353,140 +341,101 @@ export function DirectoryView() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                <AnimatePresence initial={false}>
-                  {pageItems.map((item) => (
-                    <motion.tr
-                      key={`${item.namespace}/${item.name}`}
-                      layout
-                      initial={{ opacity: 0 }}
-                      animate={{ opacity: 1 }}
-                      exit={{ opacity: 0 }}
-                      className="group border-b border-border/70 transition-colors last:border-0 hover:bg-muted/25"
-                    >
-                      <TableCell className="px-4 py-3">
-                        <div className="flex items-center gap-2.5">
-                          <span className="grid size-8 shrink-0 place-items-center rounded-full border border-border bg-secondary text-[11px] font-semibold text-secondary-foreground">
-                            {initials(item.userId)}
-                          </span>
-                          <div className="min-w-0">
-                            <div className="truncate text-[13px] font-medium">{item.userId || '—'}</div>
-                            <div className="mt-0.5 text-[11px] text-muted-foreground">
-                              {item.oa ? (
-                                <span className="font-mono">OA {item.oa}</span>
-                              ) : (
-                                '未绑定 OA'
-                              )}
-                            </div>
+                {pageItems.map((item) => (
+                  <TableRow
+                    key={`${item.namespace}/${item.name}`}
+                    className="group border-b border-border/70 transition-colors last:border-0 hover:bg-muted/25"
+                  >
+                    <TableCell className="px-4 py-3">
+                      <div className="flex items-center gap-2.5">
+                        <span className="grid size-8 shrink-0 place-items-center rounded-full border border-border bg-secondary text-[11px] font-semibold text-secondary-foreground">
+                          {initials(item.userId)}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="truncate text-[13px] font-medium">{item.userId || '—'}</div>
+                          <div className="mt-0.5 text-[11px] text-muted-foreground">
+                            {item.oa ? (
+                              <span className="font-mono">OA {item.oa}</span>
+                            ) : (
+                              '未绑定 OA'
+                            )}
                           </div>
                         </div>
-                      </TableCell>
-                      <TableCell className="px-4 py-3">
-                        <div className="truncate font-mono text-xs">{item.name || '—'}</div>
-                        <div className="mt-0.5 text-[11px] text-muted-foreground">
-                          {item.namespace || '—'}
+                      </div>
+                    </TableCell>
+                    <TableCell className="px-4 py-3">
+                      <div className="truncate font-mono text-xs">{item.name || '—'}</div>
+                      <div className="mt-0.5 text-[11px] text-muted-foreground">
+                        {item.namespace || '—'}
+                      </div>
+                    </TableCell>
+                    <TableCell className="max-w-[280px] px-4 py-3">
+                      <div className="truncate font-mono text-xs text-muted-foreground" title={item.image || ''}>
+                        {item.image || '—'}
+                      </div>
+                    </TableCell>
+                    <TableCell className="px-4 py-3">
+                      <div className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+                        <span className="rounded border border-border bg-muted/40 px-1.5 py-0.5">
+                          {item.cpu || '—'} CPU
+                        </span>
+                        <span className="rounded border border-border bg-muted/40 px-1.5 py-0.5">
+                          {item.memory || '—'}
+                        </span>
+                      </div>
+                    </TableCell>
+                    <TableCell className="px-4 py-3">
+                      <StatusBadge phase={item.phase} />
+                    </TableCell>
+                    <TableCell className="px-4 py-3">
+                      {(item.phase || '').toLowerCase() === 'running' ? (
+                        <RunningDuration startedAt={item.startedAt} variant="table" />
+                      ) : item.startedAt ? (
+                        <div className="min-w-0">
+                          <div className="text-[12px] text-muted-foreground">
+                            最近一次启动
+                          </div>
+                          <div
+                            className="mt-0.5 font-mono text-[11px] text-muted-foreground"
+                            title={`最近一次启动时间: ${formatDateTime(item.startedAt)}`}
+                          >
+                            {formatDateTime(item.startedAt)}
+                          </div>
                         </div>
-                      </TableCell>
-                      <TableCell className="max-w-[280px] px-4 py-3">
-                        <div className="truncate font-mono text-xs text-muted-foreground" title={item.image || ''}>
-                          {item.image || '—'}
+                      ) : (
+                        <div className="text-[12px] text-muted-foreground">
+                          未曾启动
                         </div>
-                      </TableCell>
-                      <TableCell className="px-4 py-3">
-                        <div className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
-                          <span className="rounded border border-border bg-muted/40 px-1.5 py-0.5">
-                            {item.cpu || '—'} CPU
-                          </span>
-                          <span className="rounded border border-border bg-muted/40 px-1.5 py-0.5">
-                            {item.memory || '—'}
-                          </span>
-                        </div>
-                      </TableCell>
-                      <TableCell className="px-4 py-3">
-                        <StatusBadge phase={item.phase} />
-                      </TableCell>
-                      <TableCell className="px-4 py-3">
-                        {(() => {
-                          const isRunning = (item.phase || '').toLowerCase() === 'running';
-                          if (isRunning) {
-                            if (item.startedAt) {
-                              const startMs = new Date(item.startedAt).getTime();
-                              const durationText = isNaN(startMs)
-                                ? '—'
-                                : formatDuration(Math.max(0, now - startMs));
-                              return (
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-1.5 text-[12px] font-medium text-emerald-600 dark:text-emerald-400">
-                                    <Clock className="size-3.5 shrink-0" strokeWidth={1.5} />
-                                    <span className="font-mono">已运行 {durationText}</span>
-                                  </div>
-                                  <div
-                                    className="mt-0.5 text-[11px] text-muted-foreground font-mono"
-                                    title={`运行起始时间: ${formatDateTime(item.startedAt)}`}
-                                  >
-                                    起: {formatDateTime(item.startedAt)}
-                                  </div>
-                                </div>
-                              );
-                            }
-                            return (
-                              <div className="flex items-center gap-1.5 text-[12px] text-muted-foreground">
-                                <Clock className="size-3.5 shrink-0" strokeWidth={1.5} />
-                                <span>运行中</span>
-                              </div>
-                            );
-                          }
-                          if (item.startedAt) {
-                            return (
-                              <div className="min-w-0">
-                                <div className="text-[12px] text-muted-foreground">
-                                  最近一次启动
-                                </div>
-                                <div
-                                  className="mt-0.5 text-[11px] text-muted-foreground font-mono"
-                                  title={`最近一次启动时间: ${formatDateTime(item.startedAt)}`}
-                                >
-                                  {formatDateTime(item.startedAt)}
-                                </div>
-                              </div>
-                            );
-                          }
-                          return (
-                            <div className="text-[12px] text-muted-foreground">
-                              未曾启动
-                            </div>
-                          );
-                        })()}
-                      </TableCell>
-                      <TableCell className="px-4 py-3 text-right">
-                        <RowActions
-                          item={item}
-                          onStop={confirmStop}
-                          onEdit={() => void loadWorkspace(item.userId, item.namespace || 'bocomwork')}
-                          onWakeup={() => void inlineWakeup(item.userId, item.namespace || 'bocomwork')}
-                          busy={!!operation}
-                        />
-                      </TableCell>
-                    </motion.tr>
-                  ))}
-                </AnimatePresence>
+                      )}
+                    </TableCell>
+                    <TableCell className="px-4 py-3 text-right">
+                      <RowActions
+                        item={item}
+                        onStop={confirmStop}
+                        onEdit={() => void loadWorkspace(item.userId, item.namespace || 'bocomwork')}
+                        onWakeup={() => void inlineWakeup(item.userId, item.namespace || 'bocomwork')}
+                        busy={!!operation}
+                      />
+                    </TableCell>
+                  </TableRow>
+                ))}
               </TableBody>
             </Table>
           )}
 
           {!isDesktop && (
-          <div className="divide-y divide-border">
-            {pageItems.map((item) => (
-              <WorkspaceCard
-                key={`${item.namespace}/${item.name}`}
-                item={item}
-                now={now}
-                onStop={confirmStop}
-                onEdit={() => void loadWorkspace(item.userId, item.namespace || 'bocomwork')}
-                onWakeup={() => void inlineWakeup(item.userId, item.namespace || 'bocomwork')}
-                busy={!!operation}
-              />
-            ))}
-          </div>
+            <div className="divide-y divide-border">
+              {pageItems.map((item) => (
+                <WorkspaceCard
+                  key={`${item.namespace}/${item.name}`}
+                  item={item}
+                  onStop={confirmStop}
+                  onEdit={() => void loadWorkspace(item.userId, item.namespace || 'bocomwork')}
+                  onWakeup={() => void inlineWakeup(item.userId, item.namespace || 'bocomwork')}
+                  busy={!!operation}
+                />
+              ))}
+            </div>
           )}
 
           {initialLoading && (
@@ -508,9 +457,9 @@ export function DirectoryView() {
             <div className="p-3">
               <EmptyState
                 icon={<Inbox className="size-5" />}
-                title={directory.search ? '没有匹配的实例' : '还没有工作空间'}
+                title={directory.search || directory.filter !== 'all' ? '没有匹配的实例' : '还没有工作空间'}
                 description={
-                  directory.search
+                  directory.search || directory.filter !== 'all'
                     ? '试试更换关键词或切换状态筛选。'
                     : directory.namespace === 'all'
                       ? '当前集群中还没有任何工作空间实例。'
@@ -537,8 +486,8 @@ export function DirectoryView() {
                   variant="outline"
                   size="iconSm"
                   aria-label="上一页"
-                  disabled={safePage <= 1}
-                  onClick={() => setPage((value) => Math.max(1, value - 1))}
+                  disabled={safePage <= 1 || directory.loading}
+                  onClick={() => setPage(Math.max(1, safePage - 1))}
                 >
                   <ChevronLeft className="size-3.5" />
                 </Button>
@@ -546,8 +495,8 @@ export function DirectoryView() {
                   variant="outline"
                   size="iconSm"
                   aria-label="下一页"
-                  disabled={safePage >= totalPages}
-                  onClick={() => setPage((value) => Math.min(totalPages, value + 1))}
+                  disabled={safePage >= totalPages || directory.loading}
+                  onClick={() => setPage(Math.min(totalPages, safePage + 1))}
                 >
                   <ChevronRight className="size-3.5" />
                 </Button>
@@ -658,14 +607,12 @@ function RowActions({
 
 function WorkspaceCard({
   item,
-  now,
   onStop,
   onEdit,
   onWakeup,
   busy,
 }: {
   item: WorkspaceItem;
-  now: number;
   onStop: (item: WorkspaceItem) => void;
   onEdit: () => void;
   onWakeup: () => void;
@@ -703,18 +650,9 @@ function WorkspaceCard({
         <div className="mt-2 flex items-center gap-1.5 border-t border-border/50 pt-1.5 text-[11px]">
           <Clock className="size-3.5 shrink-0 text-muted-foreground" />
           {phase === 'running' ? (
-            item.startedAt ? (
-              <span className="font-mono text-emerald-600 dark:text-emerald-400">
-                已运行 {formatDuration(Math.max(0, now - new Date(item.startedAt).getTime()))}
-                <span className="text-muted-foreground font-sans ml-1.5">
-                  (起: {formatDateTime(item.startedAt)})
-                </span>
-              </span>
-            ) : (
-              <span className="text-muted-foreground">运行中</span>
-            )
+            <RunningDuration startedAt={item.startedAt} variant="card" />
           ) : item.startedAt ? (
-            <span className="text-muted-foreground font-mono">
+            <span className="font-mono text-muted-foreground">
               上次启动: {formatDateTime(item.startedAt)}
             </span>
           ) : (
