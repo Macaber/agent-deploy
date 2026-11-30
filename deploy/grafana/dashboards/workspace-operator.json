@@ -705,7 +705,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (phase, cluster) (workspace_active_instances{cluster=~\"$cluster\"})",
+          "expr": "max by (phase, cluster) (workspace_active_instances{cluster=~\"$cluster\"})",
           "instant": false,
           "legendFormat": "{{cluster}} · {{phase}}",
           "range": true,

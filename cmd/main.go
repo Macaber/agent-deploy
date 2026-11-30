@@ -178,6 +178,20 @@ func main() {
 		metricsServerOptions.FilterProvider = filters.WithAuthenticationAndAuthorization
 	}
 
+	const leaderElectionID = "fcd9fd4d.example.com"
+	leaderElectionNamespace := controller.ResolveLeaderElectionNamespace()
+
+	var metricsProxy *controller.LeaderMetricsProxy
+	if enableLeaderElection && metricsAddr != "0" {
+		metricsProxy = controller.NewLeaderMetricsProxy(controller.LeaderMetricsProxyConfig{
+			LeaseName:      leaderElectionID,
+			LeaseNamespace: leaderElectionNamespace,
+			MetricsPort:    controller.ParseMetricsPort(metricsAddr),
+			Secure:         secureMetrics,
+		})
+		metricsServerOptions.FilterProvider = metricsProxy.FilterProvider(metricsServerOptions.FilterProvider)
+	}
+
 	// If the certificate is not specified, controller-runtime will automatically
 	// generate self-signed certificates for the metrics server. While convenient for development and testing,
 	// this setup is not recommended for production.
@@ -200,14 +214,15 @@ func main() {
 	restConfig.Burst = kubeAPIBurst
 
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
-		Scheme:                 scheme,
-		Metrics:                metricsServerOptions,
-		WebhookServer:          webhookServer,
-		HealthProbeBindAddress: probeAddr,
-		Cache:                  newCacheOptions(),
-		Client:                 newClientOptions(),
-		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "fcd9fd4d.example.com",
+		Scheme:                  scheme,
+		Metrics:                 metricsServerOptions,
+		WebhookServer:           webhookServer,
+		HealthProbeBindAddress:  probeAddr,
+		Cache:                   newCacheOptions(),
+		Client:                  newClientOptions(),
+		LeaderElection:          enableLeaderElection,
+		LeaderElectionID:        leaderElectionID,
+		LeaderElectionNamespace: leaderElectionNamespace,
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
 		// when the Manager ends. This requires the binary to immediately end when the
 		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
@@ -223,6 +238,10 @@ func main() {
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
 		os.Exit(1)
+	}
+
+	if metricsProxy != nil {
+		metricsProxy.Bind(mgr.Elected(), mgr.GetAPIReader())
 	}
 
 	if err := (&controller.WorkspaceReconciler{

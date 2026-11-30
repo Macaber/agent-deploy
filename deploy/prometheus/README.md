@@ -461,11 +461,22 @@ Prometheus 的 ServiceAccount 是否有该命名空间的 `services/endpoints` �
 （看板里已用 `max()` 而非 `sum()` 聚合，能容忍多副本，但重复抓取会让
 `rate()`/`histogram_quantile()` 失真。）
 
-### 多副本（HA）时数字不对
+### 多副本（HA）时的指标抓取行为
 
-`replicas: 1` 时无需关心。若将来扩到多副本：只有 Leader 会更新这些 Gauge，
-Standby 暴露的是 0；**看板用 `max()` 聚合**已能取到 Leader 的真实值，
-但告警表达式请统一写 `max(...)`，不要写 `sum(...)`。
+`agent-deploy-controller-manager` 以 `replicas: 2` + `--leader-elect` 运行时，只有 Leader 副本
+真正驱动工作空间调谐并更新指标；Standby 副本本身不持锁、不调谐。为了让所有抓取方式都开箱即用，
+Manager 内置了 **Standby → Leader 透明指标代理**：
+
+- **通过 Service VIP / NodePort / SLB / Ingress / `port-forward svc/...` 抓取**：请求若被 kube-proxy
+  或负载均衡路由到 Standby 副本，Standby 会通过 Leader Election Lease 自动定位当前 Leader Pod IP，
+  并将 `/metrics` 请求透明转发给 Leader（响应头带 `X-Metrics-Role: standby`、`X-Metrics-Proxied-To: <leader-pod>`）。
+  这样集群外 Prometheus 单点抓取 NodePort/SLB 时永远拿到 Leader 的真实指标，不会出现全 0 或计数器来回跳变。
+- **通过 `ServiceMonitor` / `role: endpoints` / `role: pod` 按 Pod IP 逐个抓取**：请求 `Host` 直接命中
+  Pod 自身 IP，Standby 会直接返回本地指标（`X-Metrics-Role: standby`），避免多 Pod 聚合时数据翻倍。
+- **主备切换瞬态**：若切换瞬间暂无可用 Leader，Standby 会返回 `503 Service Unavailable`（而非回退返回 0），
+  避免 Prometheus 写入虚假的 0 值断崖。
+- **排查 Standby 本地进程指标**：在请求加上 `?local=1` 查询参数或 `X-Metrics-Local: 1` 请求头即可绕过代理直接读该副本自身指标。
+- 告警表达式仍建议统一使用 `max(...)`（如 `max by (cluster) (workspace_running_instances)`），避免写 `sum(...)` 误加和。
 
 ### 峰值重启后变小
 
