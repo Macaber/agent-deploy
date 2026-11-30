@@ -125,9 +125,7 @@ flowchart TD
 cmd/workspace-gateway/
 ├── main.go              # 启动入口、Flag/Env 解析、优雅停机、HTTP/Metrics/Probe Server
 ├── router.go            # 路由表快照（atomic.Pointer）、Host/Path 解析、多命名空间消歧
-├── source.go            # BackendSource 接口定义（EndpointSlice / Pod 双实现无缝切换）
-├── source_eps.go        # Phase 1 默认：Watch Workspace + EndpointSlice（复用 K8s Ready 判定）
-├── source_pod.go        # Phase 2 切换：Watch Workspace + Pod（零 Service 直连 PodIP）
+├── source.go            # controller-runtime cache 构建、双数据源事件注册（endpointslice / pod）
 ├── proxy.go             # ReverseProxy 封装、WS/SSE 零缓冲、安全重试、ws 级并发连接限流、安全校验
 ├── metrics.go           # Prometheus 指标暴露（:9090/metrics）
 └── *_test.go            # 全量单测（路由、探活状态码、WS/SSE、限流、串号拦截、重试、故障切换）
@@ -155,8 +153,8 @@ type RouteTable struct {
     ByHost map[string]*RouteEntry
     // 精确索引：namespace/wsName -> RouteEntry（供可选直连路径或 X-Workspace-Namespace 使用）
     ByKey map[string]*RouteEntry
-    // 辅助索引：(namespace, owner) -> wsName（仅在启用可选直连路径模式时使用）
-    ByOwner map[string]string
+    // 辅助索引：同名 wsName 出现在多个非默认 namespace 时记录，Host 访问返回 404
+    AmbiguousNames map[string]struct{}
 }
 ```
 
@@ -308,17 +306,19 @@ spec:
 1. **新增启动参数 / 环境变量**：
    - `--disable-per-workspace-ingress`（env `DISABLE_PER_WORKSPACE_INGRESS`，默认 `false`，灰度验证后切 `true`）；
    - `--unified-gateway-namespaces`（env `UNIFIED_GATEWAY_NAMESPACES`，逗号分隔，可选；为空且开关为 `true` 时表示全集群生效；非空时仅对指定 namespace 跳过建 Ingress，方便先灰测试 namespace）；
+   - 灰度时无需改清单，直接给 Operator Deployment 注入环境变量（滚动生效）：`kubectl -n agent-deploy-system set env deployment/agent-deploy-controller-manager DISABLE_PER_WORKSPACE_INGRESS=true UNIFIED_GATEWAY_NAMESPACES=bocomwork`；
    - 支持单实例灰度标注：Workspace 带有 annotation `ai.example.com/unified-gateway: "true"` 时同样跳过建 `<ws>-ingress`（支持在 `bocomwork` 内挑选 1~10 个白名单用户先灰度）。
+   - **注解与全局开关相互独立**：注解为 `"true"` 时即使开关仍为 `false` 也跳过创建；全局开关开启后，注解不受 `--unified-gateway-namespaces` 范围限制。
 2. **`reconcileIngress` 逻辑改动（约 10 行）**：
    - 若当前 Workspace 命中上述条件，直接返回 `getWorkspaceHost(ws.Name), nil`；
    - **不再执行 `uncachedReader().Get` / `Create` / `Update` Ingress**；
    - `ws.Status.Endpoint` 照常写入 `<wsName>.<WORKSPACE_DOMAIN>`，[`canShortCircuitIdleWorkspace`](../internal/controller/workspace_controller.go#L518-L553) 与 `api-server` 逻辑零破坏。
-3. **存量 `<ws>-ingress` 限速清理工具**：
-   - 独立提供 CLI / 一次性 Job（例如 `cmd/workspace-gateway-cleanup` 或 `scripts/cleanup-workspace-ingresses.sh`），按 **20~50 QPS 令牌桶**匀速删除带 `app=workspace` 标签的 `<ws>-ingress`；
+3. **存量 `<ws>-ingress` 限速清理工具**（已实现：[`cmd/workspace-gateway-cleanup`](../cmd/workspace-gateway-cleanup/main.go)）：
+   - 一次性 CLI / Job，按 **20~50 QPS 令牌桶**匀速删除带 `app=workspace` 标签的 `<ws>-ingress`；
    - **安全护栏**：
      - 显式排除静态泛域名 Ingress `workspace-unified-wildcard-ingress`（按名称 + 无 `workspace` 标签双重过滤）；
      - 优先清理 `Sleeping/Stopped` 态 Workspace 的 Ingress，再分批清理 `Running` 态；
-     - 支持 `--dry-run`、`--namespace`、`--qps`、`--batch-limit`。
+     - 支持 `--dry-run`、`--namespace`、`--phases`、`--qps`、`--batch-limit`、`--batch-interval`。
    - **分波执行，控制 reload 冲击**：每删一批 Ingress，ingress-nginx 就 reload 一次，在线 Workspace 的长连接会被甩到老 worker。必须先在 ConfigMap 设置 `worker-shutdown-timeout: "120s"`（否则老 worker 要挂到 24h），然后：
      - 每波约 `2,000` 个，波间间隔 `5` 分钟，观测 `shutting down` worker 数归零、内存回落后再进行下一波；
      - 先休眠态、后在线态；在线态清理安排在低峰；
@@ -463,6 +463,7 @@ kubectl -n agent-deploy-system get networkpolicy
 | 2026-11-30 | 存量清理改为分波 + `worker-shutdown-timeout`；新增 R10、§3.1 `--rebuild`、修订 §5.2 回滚 | 每批删除都会触发 reload；任务包 A 休眠短路使全局回滚不会自动重建休眠态 Ingress |
 | 2026-11-30 | 工期调整为 Phase 1 `9~13` 人天；内存估算标注为待压测确认 | 原估计偏乐观 |
 | 2026-11-30 | 新增 §6.3 核实命令与记录；PDB、HPA 指标说明 | 实施前核实已在 UAT 完成 |
+| 2026-11-30 | Phase 1 代码落地：`cmd/workspace-gateway`、Operator 开关、`cmd/workspace-gateway-cleanup`、`worker-shutdown-timeout`；模块结构同步实现 | 文档与代码保持一致，清理/回滚工具共用 `BuildWorkspaceIngress` |
 
 ---
 

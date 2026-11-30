@@ -331,6 +331,7 @@ data:
   upstream-keepalive-timeout: "60"
   keep-alive: "75"
   keep-alive-requests: "10000"
+  worker-shutdown-timeout: "120s"
   client-header-buffer-size: "16k"
   client-body-buffer-size: "128k"
   proxy-buffer-size: "16k"

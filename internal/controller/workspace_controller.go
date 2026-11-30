@@ -122,6 +122,12 @@ type WorkspaceReconciler struct {
 	// is rebuilt from a cluster-wide Workspace list (Task 5.2). Defaults to 15 minutes
 	// if unset or <= 0.
 	ActiveInstancesSyncInterval time.Duration
+	// DisablePerWorkspaceIngress stops creating <ws>-ingress objects because the
+	// unified workspace-gateway now serves them (Phase 1). Defaults to false.
+	DisablePerWorkspaceIngress bool
+	// UnifiedGatewayNamespaces limits the switch above to these namespaces. An
+	// empty set means every namespace once the switch is enabled.
+	UnifiedGatewayNamespaces map[string]struct{}
 	// backfillStartedAtOnce ensures historical Workspaces missing StartedAt are backfilled only once on startup.
 	backfillStartedAtOnce sync.Once
 	// migrationCleanupDone caches namespaces whose legacy-egress cleanup has
@@ -1777,66 +1783,22 @@ func (r *WorkspaceReconciler) reconcileService(ctx context.Context, ws *aiv1alph
 }
 
 func (r *WorkspaceReconciler) reconcileIngress(ctx context.Context, ws *aiv1alpha1.Workspace, svcName string) (string, error) {
+	host := getWorkspaceHost(ws.Name)
+	if r.useUnifiedGateway(ws) {
+		// The wildcard Ingress already routes this host to workspace-gateway.
+		// Status.Endpoint is still written by the caller, so api-server and
+		// canShortCircuitIdleWorkspace are unaffected.
+		return host, nil
+	}
+
 	ingressName := ws.Name + "-ingress"
+	desired := BuildWorkspaceIngress(ws, svcName)
 	ingress := &networkingv1.Ingress{}
 	// Uncached for the same reason as Services (no informer for Ingress).
 	err := r.uncachedReader().Get(ctx, client.ObjectKey{Namespace: ws.Namespace, Name: ingressName}, ingress)
-
-	host := getWorkspaceHost(ws.Name)
-	pathType := networkingv1.PathTypePrefix
-
-	ingressClassName := "nginx"
-	ingressSpec := networkingv1.IngressSpec{
-		IngressClassName: &ingressClassName,
-		Rules: []networkingv1.IngressRule{
-			{
-				Host: host,
-				IngressRuleValue: networkingv1.IngressRuleValue{
-					HTTP: &networkingv1.HTTPIngressRuleValue{
-						Paths: []networkingv1.HTTPIngressPath{
-							{
-								Path:     "/",
-								PathType: &pathType,
-								Backend: networkingv1.IngressBackend{
-									Service: &networkingv1.IngressServiceBackend{
-										Name: svcName,
-										Port: networkingv1.ServiceBackendPort{
-											Number: 80,
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	labels := buildWorkspaceLabels(ws)
-
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			ingress = &networkingv1.Ingress{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      ingressName,
-					Namespace: ws.Namespace,
-					Labels:    labels,
-					Annotations: map[string]string{
-						"nginx.ingress.kubernetes.io/ssl-redirect":              "false",
-						"nginx.ingress.kubernetes.io/proxy-connect-timeout":     "10",
-						"nginx.ingress.kubernetes.io/proxy-body-size":           "100m",
-						"nginx.ingress.kubernetes.io/proxy-read-timeout":        "86400",
-						"nginx.ingress.kubernetes.io/proxy-send-timeout":        "86400",
-						"nginx.ingress.kubernetes.io/proxy-buffering":           "off",
-						"nginx.ingress.kubernetes.io/proxy-http-version":        "1.1",
-						"nginx.ingress.kubernetes.io/limit-connections":         "200",
-						"nginx.ingress.kubernetes.io/proxy-next-upstream":       "error timeout invalid_header http_502 http_503",
-						"nginx.ingress.kubernetes.io/proxy-next-upstream-tries": "3",
-					},
-				},
-				Spec: ingressSpec,
-			}
+			ingress = desired
 			if err := ctrl.SetControllerReference(ws, ingress, r.Scheme); err != nil {
 				return "", err
 			}
@@ -1849,34 +1811,22 @@ func (r *WorkspaceReconciler) reconcileIngress(ctx context.Context, ws *aiv1alph
 	}
 
 	needsUpdate := false
-	if !maps.Equal(ingress.Labels, labels) {
-		ingress.Labels = labels
+	if !maps.Equal(ingress.Labels, desired.Labels) {
+		ingress.Labels = desired.Labels
 		needsUpdate = true
 	}
 	if ingress.Annotations == nil {
 		ingress.Annotations = make(map[string]string)
 		needsUpdate = true
 	}
-	expectedAnnotations := map[string]string{
-		"nginx.ingress.kubernetes.io/ssl-redirect":              "false",
-		"nginx.ingress.kubernetes.io/proxy-connect-timeout":     "10",
-		"nginx.ingress.kubernetes.io/proxy-body-size":           "100m",
-		"nginx.ingress.kubernetes.io/proxy-read-timeout":        "86400",
-		"nginx.ingress.kubernetes.io/proxy-send-timeout":        "86400",
-		"nginx.ingress.kubernetes.io/proxy-buffering":           "off",
-		"nginx.ingress.kubernetes.io/proxy-http-version":        "1.1",
-		"nginx.ingress.kubernetes.io/limit-connections":         "200",
-		"nginx.ingress.kubernetes.io/proxy-next-upstream":       "error timeout invalid_header http_502 http_503",
-		"nginx.ingress.kubernetes.io/proxy-next-upstream-tries": "3",
-	}
-	for k, v := range expectedAnnotations {
+	for k, v := range desired.Annotations {
 		if ingress.Annotations[k] != v {
 			ingress.Annotations[k] = v
 			needsUpdate = true
 		}
 	}
-	if !equality.Semantic.DeepEqual(ingress.Spec, ingressSpec) {
-		ingress.Spec = ingressSpec
+	if !equality.Semantic.DeepEqual(ingress.Spec, desired.Spec) {
+		ingress.Spec = desired.Spec
 		needsUpdate = true
 	}
 	if needsUpdate {
@@ -2691,12 +2641,20 @@ func buildWorkspaceSecurityContexts() (*corev1.PodSecurityContext, *corev1.Secur
 	}
 }
 
-func getWorkspaceHost(wsName string) string {
+func workspaceDomain() string {
 	domain := os.Getenv("WORKSPACE_DOMAIN")
 	if domain == "" {
 		domain = "localhost"
 	}
+	return domain
+}
+
+func workspaceHost(wsName, domain string) string {
 	return fmt.Sprintf("%s.%s", wsName, domain)
+}
+
+func getWorkspaceHost(wsName string) string {
+	return workspaceHost(wsName, workspaceDomain())
 }
 
 func getProbeHandler(ws *aiv1alpha1.Workspace) corev1.ProbeHandler {

@@ -120,6 +120,14 @@ build: manifests generate fmt vet ## Build manager binary.
 run: manifests generate fmt vet ## Run a controller from your host.
 	go run ./cmd/main.go
 
+.PHONY: workspace-gateway
+workspace-gateway: ## Build the unified workspace-gateway binary.
+	go build -buildvcs=false -o bin/workspace-gateway ./cmd/workspace-gateway
+
+.PHONY: workspace-gateway-cleanup
+workspace-gateway-cleanup: ## Build the migration/rollback CLI.
+	go build -buildvcs=false -o bin/workspace-gateway-cleanup ./cmd/workspace-gateway-cleanup
+
 # If you wish to build the manager image targeting other platforms you can use the --platform flag.
 # (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.
 # More info: https://docs.docker.com/develop/develop-images/build_enhancements/
@@ -143,6 +151,13 @@ OSS_MIGRATE_PLATFORM ?= linux/amd64
 .PHONY: docker-build-oss-migrate-server
 docker-build-oss-migrate-server: ## Build the oss-migrate-server image (Deployment; OSS to OSS data migration, embeds portal.html, bundles ossutil).
 	$(CONTAINER_TOOL) build --platform $(OSS_MIGRATE_PLATFORM) -f Dockerfile.oss-migrate-server -t $(OSS_MIGRATE_IMG) .
+
+GATEWAY_IMG ?= workspace-gateway:latest
+GATEWAY_PLATFORM ?= linux/amd64
+
+.PHONY: docker-build-workspace-gateway
+docker-build-workspace-gateway: ## Build the unified workspace-gateway image.
+	$(CONTAINER_TOOL) build --platform $(GATEWAY_PLATFORM) -f Dockerfile.workspace-gateway -t $(GATEWAY_IMG) .
 
 ##@ Build & save images (docker build --platform + docker save to deploy/)
 
