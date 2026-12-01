@@ -2738,11 +2738,13 @@ func getReadinessProbe(ws *aiv1alpha1.Workspace) *corev1.Probe {
 	return &corev1.Probe{
 		ProbeHandler:        getProbeHandler(ws),
 		InitialDelaySeconds: 1,
-		// StartupProbe (2s period) handles fast startup detection; ReadinessProbe
-		// runs at a relaxed 10s cadence with a 5s timeout to cut kubelet probe
-		// load across thousands of active Pods and tolerate FUSE storage jitter.
+		// Keep PeriodSeconds at 2s: kubelet does not immediately trigger a readiness
+		// probe when StartupProbe succeeds, so a longer period (e.g. 10s) adds up to
+		// a full period of dead wait before the Pod becomes Ready and enters Service
+		// Endpoints, hurting workspace startup latency and causing 504s under load.
+		// TimeoutSeconds stays at 5s with FailureThreshold 3 to tolerate FUSE jitter.
 		TimeoutSeconds:   5,
-		PeriodSeconds:    10,
+		PeriodSeconds:    2,
 		SuccessThreshold: 1,
 		FailureThreshold: 3,
 	}

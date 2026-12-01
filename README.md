@@ -1,225 +1,287 @@
-# agent-deploy (Workspace Operator)
+# agent-deploy (Workspace Operator Platform)
 
-基于 Kubernetes 自定义资源（CRD）的云端 Agent 工作空间管理器。内置基于 `idleTimeout` + `lastActiveTime` 的会话超时休眠，由 Operator 统一管理 Deployment 副本，为每个用户/智能体提供安全隔离、按需启动且持久化的工作环境。
+基于 Kubernetes 自定义资源（CRD `workspaces.ai.example.com`）构建的企业级 **Agent 云端工作空间托管平台**。围绕 `Workspace` 声明式 API，系统集成了 **Workspace Operator 控制器**、**API-Server 网关与内置 Web Portal**、**南北向入站路由（Ingress-Nginx）**、**统一出站双防线控制（Envoy + NetworkPolicy + iptables SSRF Guard）**、**OSS CSI + ossfs 1.0 持久化存储底座**、**数据迁移服务（LocalPath→OSS / OSS→OSS）** 以及 **Prometheus/Grafana 可观测性体系**，面向数万存量、数千并发在线 Agent 工作空间场景打造。
 
-## 项目描述
-
-`agent-deploy` 项目通过引入自定义资源 `Workspace`，将底层 Deployment、PVC、Service、Ingress 封装起来。平台可通过声明式 API 创建 `Workspace` 实例，由 Operator 完成资源编排与生命周期管理。
-
-**核心特性：**
-
-- **存储与配置挂载：** 存储底座已定版为 **OSS 对象存储卷 + ossfs 1.0**（CSI，`fuseType: ossfs`），支持独立工作区 PVC、预先存在的共享存储卷（`sharedVolumeMounts`，如 `global-oss-share-pvc`）以及 Kubernetes ConfigMap 卷挂载（`configMapVolumeMounts`），方便为 Agent 注入共享资源和外部配置文件（如 `bocomwork-config`）。NAS/NFS 与 Local Path 降级为附录备选。
-- **副本与休眠：**
-  - `stopped=true`：Operator 将 Deployment 副本置为 0（手动停止）。
-  - 配置了 `idleTimeout`：自 `status.lastActiveTime` 起超过该时长后缩容为 0（`Sleeping`）。`lastActiveTime` 在创建/API 唤醒时刷新，**不是** Ingress 实时流量闲置探测。
-  - 省略 `idleTimeout`：不会按会话窗口自动休眠，副本由 Operator 保持为 1（除非手动停止）。
+> **新接手项目 / 生产值班必读**：完整的系统架构图解、各组件内部机制与全链路生产排障实战指南请直接阅读 **[生产架构全景与排障实战手册](docs/production_architecture_and_troubleshooting.md)**。
 
 ---
 
-## 存储方案（已定版）
+## 系统全景架构
 
-当前生产环境统一采用 **OSS 对象存储卷 + ossfs 1.0**，不再以 NAS/NFS 或 Local Path 作为生产存储；阿里云 ACK 部署包（`deploy-ack/`）**暂不启用**。
+平台遵循**控制面与数据面解耦**原则：API-Server 与 Workspace Operator 负责声明式编排与状态收敛，业务流量由外层 Nginx / Ingress-Nginx（入站）和共享 Envoy / Calico NetworkPolicy（出站）承载，持久化数据由 OSS CSI 四组件（ossfs 1.0 FUSE Pod）直接落盘到对象存储。
 
-- 定版结论、选型依据与文档地图：[docs/storage_plan.md](docs/storage_plan.md)
-- 离线部署主线（OSS + ossfs 1.0，附录含 Local/NAS/ACK）：[docs/offline_deployment_guide.md](docs/offline_deployment_guide.md)
-- 运行期数据链路与排障：[docs/oss_storage_architecture.md](docs/oss_storage_architecture.md)
-- 存量数据迁移到 OSS：[docs/storage_migration_guide.md](docs/storage_migration_guide.md)
+```mermaid
+flowchart TB
+    subgraph ClientLayer["用户与运维入口"]
+        User["开发者浏览器 / WebIDE / SSE"]
+        Admin["平台管理员 / 三方系统"]
+    end
 
-> Operator 在 StorageClass 为 OSS（`ossplugin.csi.alibabacloud.com`）时会自动创建静态 PV（子路径 `/workspaces/<workspace-name>`，`ReadWriteMany`，`Retain`）并绑定 PVC；删除 Workspace 不删除 PV/PVC，也不清空 OSS 数据。
+    subgraph ControlPlane["控制面 (Control Plane)"]
+        APISrv["api-server (ns: default, 3副本)\n内置 Web Portal / 缓存分页 / SSE / 批量重启 / 出站配置"]
+        K8sAPI[("Kubernetes API Server & etcd")]
+        Op["workspace-operator (ns: agent-deploy-system, 2副本 HA)\nLeader Election / 缓存裁剪 / spec-hash / 休眠短路 / 指标代理"]
+    end
+
+    subgraph InboundPlane["入站数据面 (External -> Pod)"]
+        OuterNginx["外层 Nginx (生产网关)\nCookie oa -> Host 改写 & Canary 分流"]
+        Ingress["ingress-nginx-controller (hostNetwork :80/:443)"]
+        Svc["Workspace Service (ClusterIP :80)"]
+    end
+
+    subgraph WorkloadPlane["Agent 计算与存储面 (ns: bocomwork / ack-csi-fuse)"]
+        Pod["Agent Workspace Pod\n(Deployment / 可选 Kata MicroVM / 非Root就绪)"]
+        CSIPlugin["csi-plugin-oss (DaemonSet)\nNodePublish bind-mount"]
+        FusePod["ossfs 1.0 FUSE Pod (ns: ack-csi-fuse)\n每卷独立挂载"]
+        CSICtrl["csi-controller-oss (Deployment)\nAttach/Detach & FUSE Pod 管理"]
+        OSS[("OSS 对象存储 Bucket\n/workspaces/{ws} & /shared-assets")]
+    end
+
+    subgraph EgressPlane["出站双防线 (Pod -> External)"]
+        NetPol["Calico NetworkPolicy\nworkspace-egress-v1 / workspace-shared-netpol"]
+        Proxy["workspace-egress (ns: agent-deploy-system, 2副本)\nEnvoy :3128 + egress-guard(iptables) + egress-sync(RDS)"]
+        ExtTarget["外部模型 API / 白名单内网服务"]
+    end
+
+    subgraph OpsPlane["可观测性与数据迁移"]
+        Prom["Prometheus & Grafana\n13 面板规模/调谐水位看板"]
+        Migrate["migrate-server (LocalPath->OSS)\noss-migrate-server (OSS->OSS)"]
+    end
+
+    User -->|"HTTP/WS/SSE"| OuterNginx
+    OuterNginx -->|"Host: ws-{user}.bocomcode"| Ingress
+    Ingress --> Svc --> Pod
+
+    Admin -->|"Portal / REST API"| APISrv
+    APISrv -->|"Informer Watch + 写 CR/CM"| K8sAPI
+    Op <-->|"Watch & Reconcile"| K8sAPI
+    Op -.->|"编排 Deploy/Svc/Ingress/PV/PVC/NetPol"| Pod
+
+    Pod -->|"HTTP_PROXY :3128 (域名白名单)"| Proxy
+    Pod -->|"直连 (IP白名单 / DNS / 基础服务)"| NetPol
+    Proxy -->|"egress-guard 防 SSRF 校验"| ExtTarget
+    NetPol --> ExtTarget
+
+    Pod ---|"内核 FUSE /workspace"| FusePod
+    CSIPlugin -.->|"bind-mount"| Pod
+    CSICtrl -.->|"创建/回收"| FusePod
+    FusePod <-->|"异步读写"| OSS
+
+    Op -->|"HTTP :8080/metrics"| Prom
+    Migrate -->|"ossutil 迁移"| OSS
+```
 
 ---
 
-## 项目目录结构说明
+## 核心组件一览
 
-本项目包含 Kubernetes Operator 控制器与 API 网关（API-Server）两部分，整体文件布局与说明如下：
+| 组件 | 源码入口 | 生产部署位置 | 副本 / 形态 | 核心职责 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Workspace Operator** | `cmd/main.go`<br>`internal/controller/` | `agent-deploy-system`<br>`agent-deploy-controller-manager` | Deployment 2 副本<br>（1 主 1 备，硬反亲和） | 监听 `Workspace` CR，编排静态 OSS PV/PVC、Deployment、Service、Ingress、共享 NetworkPolicy；管理 `idleTimeout` 休眠、非 Root 守卫、统一出站接管、Prometheus 指标与主备指标代理 |
+| **API-Server & Portal** | `cmd/api-server/`<br>`web/portal/` | `default`<br>`api-server` | Deployment 3 副本<br>NodePort `30000` / `:3000` | 对外暴露 RESTful API 与单文件内嵌 Web 控制台（目录分页、Studio 编排、出站白名单管理、批量重启）；内置 5 万级 Informer 本地物化缓存、SSE 事件推送与 Ingress 探活 |
+| **Ingress-Nginx** | `deploy/ingress-deploy.yaml` | `ingress-nginx`<br>`ingress-nginx-controller` | Deployment 2 副本<br>`hostNetwork: true` | 监听物理机 `80`/`443`，按 Host（`<ws>.bocomcode`）将 HTTP / WebSocket / SSE 长连接路由至目标 Workspace Service |
+| **统一出站代理体系** | `internal/egress/`<br>`cmd/egress-guard/`<br>`cmd/egress-sync/` | `agent-deploy-system`<br>`workspace-egress` | Deployment 2 副本<br>Service `:3128` | `allowlist` 模式下承接 HTTP/HTTPS 域名白名单代理；`egress-guard` 通过 iptables（UID 101）防 SSRF；`egress-sync` 监听 ConfigMap 原子热更新 Envoy 文件 RDS 路由并上报加载状态 |
+| **OSS CSI 存储四组件** | `deploy/oss/`<br>`deploy/oss-public/` | `default` (`csi-controller-oss` / `csi-plugin-oss`)<br>`ack-csi-fuse` (FUSE Pod) | Controller 1 副本<br>Node Plugin DaemonSet<br>每卷 1 个 FUSE Pod | **生产唯一存储底座（OSS + ossfs 1.0）**；支持独立工作区静态 PV（`/workspaces/<ws>`，RWX，Retain）、公共共享卷（`global-oss-share-pvc`）与 ConfigMap 挂载 |
+| **数据迁移服务** | `cmd/migrate-server/`<br>`cmd/oss-migrate-server/` | `default` | `migrate-server` DaemonSet (`:30080`)<br>`oss-migrate-server` Deploy (`:30081`) | `migrate-server` 负责节点 LocalPath→OSS 迁移与安全清理；`oss-migrate-server` 负责 OSS→OSS 跨前缀/跨 Bucket 迁移，均内置独立 Web 控制台与安全防覆盖语义 |
+| **可观测性与诊断工具** | `deploy/prometheus/`<br>`deploy/grafana/`<br>`hack/debug-workspace-startup.sh` | 集群内/外 Prometheus + Grafana | ServiceMonitor / Scrape / 13 面板看板 | 监控工作空间规模、Running 实时与历史峰值、Reconcile 耗时与队列水位；提供停→启全链路三段耗时一键采集脚本 |
+
+---
+
+## 核心特性与设计边界
+
+- **声明式生命周期与休眠语义**：
+  - `spec.stopped=true`：Operator 将 Deployment 副本置为 `0`（`Stopped`），释放算力并保留存储。
+  - `spec.idleTimeout`：自 `status.lastActiveTime` 起超过该时长后缩容为 `0`（`Sleeping`），并附带 `0~30s` 确定性抖动防惊群。**注意**：`lastActiveTime` 仅在创建、API 唤醒或状态从非 Running 切入 Running 时更新，**并非**实时流量闲置检测。
+  - 省略 `idleTimeout`：除非手动停止，否则副本保持为 `1`。
+- **存储底座定版（OSS + ossfs 1.0）**：
+  - 生产统一锁定 **OSS 对象存储卷 + ossfs 1.0**（`StorageClass: alicloud-oss`，`fuseType: ossfs`），禁用 `ossfs2`（随机写不适用）与 `direct`。
+  - Operator 自动为每个 Workspace 创建静态 PV（`<ws>-pv`，`/workspaces/<ws>`，`ReadWriteMany`，`Retain`）与 PVC（`<ws>-pvc`），且**不设置 OwnerReference、不删除存储对象或 OSS 数据**。
+  - 支持公共共享卷 `sharedVolumeMounts`、配置文件挂载 `configMapVolumeMounts`、初始化容器 `initContainers` 与在线 PVC 扩容。
+  - Local Path、NAS/NFS 已降级为附录备选，`deploy-ack/` 暂不启用。
+- **统一出站双防线（`EGRESS_ENABLED=true`）**：
+  - 支持 `legacy`（默认，沿用命名空间级共享策略 `workspace-shared-netpol`）、`allowlist`（严格白名单）、`unrestricted`（应急全放开）三种模式。
+  - `allowlist` 模式下 **Envoy 管域名（`HTTP_PROXY:3128`，文件 RDS 秒级热更新）+ Calico NetworkPolicy 管 IP/基础服务与默认拒绝 + `egress-guard` iptables 物理兜底防 SSRF**，且内置 DNS TCP+UDP 53、保护网段与代理就绪前置门禁。
+  - 增删白名单规则热更新不重启业务 Pod；切换模式会通过 `broadcastPacer` 分批限速滚动重建 Pod。
+- **非 Root 运行能力（默认关闭，平滑演进）**：
+  - 通过 `--default-run-as-user`（当前默认 `0`，目标 `10001`）与单实例注解 `ai.example.com/run-as-user` 控制。
+  - 内置 PV 守卫：仅当 OSS PV 的 `otherOpts` 包含匹配 `uid`/`gid` 时才启用非 Root（`drop ALL`、`allowPrivilegeEscalation=false`），存量旧 PV 自动保持 Root 并上报 `RunAsUserSkipped` 事件，零中断平滑迁移。
+- **大规模性能优化（已落地任务包 A & D）**：
+  - **Operator**：Informer 缓存全面裁剪（剥离 `managedFields`、Pod `Spec`、Deployment `Template.Spec`），PV/PVC 跳过缓存，`GOMEMLIMIT=3200MiB`（4Gi Limit）；休眠态稳态短路（0 次直连读）；Deployment `ai.example.com/spec-hash` 缓存比对免回源；`RevisionHistoryLimit=0`。
+  - **API-Server**：Informer 双层内存物化缓存 + 防抖索引（5 万条分页实测 P99 `2.28ms`），gzip 响应压缩，异步 `202` + SSE `/api/workspaces/events`，Ingress 探活连接复用率 `97.4%`，`batch-restart` 支持 gzip 压缩与 ConfigMap 自动分片。
+
+---
+
+## 目录结构
 
 ```text
-├── api/                    # K8s 自定义资源 (CRD) 架构规范定义
-│   └── v1alpha1/
-│       ├── workspace_types.go # 核心：定义了 Workspace 的配置字段 (Spec) 与状态字段 (Status)
-│       └── groupversion_info.go # 定义 API 组与版本元信息 (ai.example.com/v1alpha1)
-│
-├── cmd/                    # 应用程序启动入口
-│   ├── main.go             # 核心：Operator 启动程序（注册控制器并启动调和主循环）
-│   └── api-server/
-│       ├── main.go         # 核心：对外暴露的轻量级 RESTful API 网关服务器
-│       └── portal.html     # 控制台单文件构建产物（由 //go:embed 嵌入二进制）
-│
-├── web/portal/             # 控制台前端源码（React + Vite + shadcn Nova 风格）
-│
-├── internal/               # 平台核心业务逻辑
-│   └── controller/
-│       ├── workspace_controller.go # 核心：工作空间控制器实现（负责编排创建/休眠/唤醒等逻辑）
-│       └── workspace_controller_test.go # 单元测试文件
-│
-├── config/                 # Kubebuilder / Kustomize 编排生成物，用于 K8s 集群部署配置
-│   ├── crd/                # 自动生成的 CRD 资源文件 (Yaml)
-│   ├── rbac/               # 自动生成的 RBAC 授权文件（安全策略相关）
-│   ├── manager/            # Operator 控制器 Deployment 基础配置文件
-│   └── samples/            # 样本 Workspace 实例 YAML 示例配置
-│
-├── deploy/         # 离线交付部署包目录 (专用于生产无网环境下部署)
-│   ├── oss/                # 【主线】OSS CSI 控制面/节点面/Secret/StorageClass (ossfs 1.0)
-│   ├── oss-public/         # 【主线】公共共享 OSS PV/PVC 模板
-│   ├── local/              # 附录 A：Local Path 本地盘方案（备选）
-│   ├── nfs/                # 附录 B：NFS-client-provisioner 动态分配器（备选）
-│   ├── nfs-public/         # 附录 B：NFS 公共共享 PV/PVC 模板（备选）
-│   ├── api-server-deploy.yaml # API-Server 网关的 K8s 部署配置
-│   ├── ingress-deploy.yaml    # Ingress-Nginx 网关控制器的 K8s 部署配置
-│   ├── install.yaml           # 本项目 Operator 的一键式部署清单
-│   └── grafana/ prometheus/   # 监控与看板配置
-│
-├── deploy-ack/             # 附录 C：阿里云 ACK 部署包（暂不启用）
-│
-├── docs/                   # 项目主要系统设计与操作文档
-│   ├── storage_plan.md        # 【定版】存储方案结论：OSS + ossfs 1.0
-│   ├── api_manual.md          # API-Server 网关接口调用手册 (Curl 示例)
-│   ├── workspace_user_manual.md # 工作空间使用与规格定义手册
-│   ├── deployment_architecture.md # 系统整体架构设计与组件协作说明
-│   ├── offline_deployment_guide.md # 离线生产部署指南（主线 OSS；附录 Local/NFS/ACK）
-│   └── oss_storage_architecture.md # OSS 运行期数据链路与排障
-│
-├── bin/                    # 内部编译出的可执行文件及 envtest 环境包 (K8s API 本地模拟)
-├── test/                   # 集群端到端 (E2E) 测试代码
-├── Dockerfile              # Operator 镜像打包配置
-├── Dockerfile.api-server   # API-Server 镜像打包配置（内嵌 portal.html）
-├── PROJECT                 # Kubebuilder 项目脚手架配置文件
-└── Makefile                # 项目生命周期构建命令脚本 (如 make manifests, make generate)
+├── api/v1alpha1/                  # Workspace CRD 定义 (workspace_types.go) 与自动生成代码
+├── cmd/
+│   ├── main.go                    # workspace-operator 启动入口（缓存裁剪、选主、指标代理、参数解析）
+│   ├── api-server/                # API-Server 网关、workspaceCache、batch-restart、egress API、内嵌 portal.html
+│   ├── egress-guard/              # 代理 Pod init 容器：iptables 锁死 Envoy (UID 101) 防 SSRF
+│   ├── egress-sync/               # 代理 Pod init/sidecar/探针三合一：watch ConfigMap 热更 Envoy 路由
+│   ├── migrate-server/            # DaemonSet：节点 LocalPath -> OSS 迁移服务与内嵌控制台
+│   └── oss-migrate-server/        # Deployment：OSS -> OSS 迁移服务、CLI 与内嵌控制台
+├── internal/
+│   ├── controller/                # WorkspaceReconciler 主调谐器、统一出站编排、广播限速、Prometheus 指标与主备代理
+│   └── egress/                    # 出站策略模型校验、NetworkPolicy 生成、Envoy RDS 生成、guard 规则、状态观测与预检
+├── web/portal/                    # API-Server 控制台前端源码（React 19 + Vite 7 + Tailwind CSS 4 + Zustand）
+├── config/                        # Kubebuilder / Kustomize 源清单（CRD、RBAC、manager.yaml、samples）
+├── deploy/                        # 生产离线交付包与运维清单
+│   ├── install.yaml               # Operator 一键安装清单（由 config/default 生成，勿直接手改）
+│   ├── api-server-deploy.yaml     # API-Server 3 副本 + PDB + Service/Ingress + Egress/BatchRestart RBAC
+│   ├── ingress-deploy.yaml        # Ingress-Nginx 控制器（hostNetwork + 高并发调优参数）
+│   ├── production-egress/         # 统一出站生产安装清单（egress-install.{production,old,new}.yaml & legacy 初始配置）
+│   ├── oss/ & oss-public/         # 【生产主线】OSS CSI Controller/Plugin/Secret/SC 及公共共享 PV/PVC 模板
+│   ├── migrate-server-deploy.yaml # LocalPath -> OSS 迁移 DaemonSet 清单
+│   ├── oss-migrate-server-deploy.yaml # OSS -> OSS 迁移 Deployment 清单
+│   ├── prometheus/ & grafana/     # ServiceMonitor、Scrape 配置、Recording Rules 与 13 面板 Grafana 看板
+│   ├── local/ & nfs/ & nfs-public/# 备选存储清单（仅演练/过渡使用）
+│   └── egress-production-inspect.sh # 生产出站只读体检脚本
+├── deploy-ack/                    # 阿里云 ACK 参考包（暂不启用）
+├── hack/                          # 诊断与辅助脚本（含 debug-workspace-startup.sh 全链路耗时采集脚本）
+├── docs/                          # 全量架构、运维、排障、升级手册（见下方文档地图）
+├── test/                          # 端到端测试（Kind E2E）与出站测试夹具
+├── Dockerfile*                    # 各组件容器镜像构建文件（operator/api-server/egress-guard/egress-sync/migrate*）
+└── Makefile                       # 代码生成、单测、前端构建、跨平台镜像与离线 tar 打包入口
 ```
 
 ---
 
-## 快速入门
+## 文档地图（快速索引）
 
-### 前提条件
+### 1. 架构总览与生产排障（推荐起点）
+- **[生产架构全景与排障实战手册](docs/production_architecture_and_troubleshooting.md)** — **接手项目与生产值班首选**：含 10+ 架构/状态机/时序/排障决策树图表，覆盖 `workspace-operator`、`api-server`、入站/出站网络、OSS 存储、Agent Pod 与监控全链路排障。
+- [系统部署架构与组件职责](docs/deployment_architecture.md) — 基础组件协作概览。
+- [5 万存量与数千并发改造执行方案](docs/scale_50k_plan.md) — 大规模瓶颈分析与 A~G 任务包演进路线（A、D 已落地）。
+- [统一动态网关设计方案（规划中）](docs/workspace_gateway_design.md) & [裸 Pod 编排评估](docs/bare_pod_orchestration_evaluation.md) — 下一阶段路由与计算瘦身设计。
 
-- Go 语言版本: `v1.24.6+` (或更高)
-- Docker 版本: `17.03+`
-- Kubectl 版本: `v1.11.3+`
-- 可访问的 Kubernetes 集群 (`v1.11.3+`)
+### 2. 使用与接口参考
+- [Workspace CRD 参数与状态手册](docs/workspace_user_manual.md) — `Workspace` Spec/Status 字段说明与示例。
+- [API-Server 接口调用手册](docs/api_manual.md) — REST API 参数与响应示例。
 
-### 部署到集群中
+### 3. 网络与安全专题
+- [入站网络流量全路径（外部 → Agent Pod）](docs/network_flow_external_to_pod.md) — 外层 Nginx、Ingress-Nginx、Service 与大规模 Reload 瓶颈解析。
+- [出站网络与统一白名单架构（Agent Pod → 外部）](docs/network_flow_pod_to_external.md) — Envoy 正向代理、Calico NetworkPolicy 与 `egress-guard` 防 SSRF 原理。
+- [Workspace 非 Root 化迁移 Runbook](docs/workspace-nonroot-migration.md) — UID 10001 切换顺序、存量 PV 重建铁律与回滚方案。
 
-**1. 构建控制器镜像并推送到指定的镜像仓库 `IMG`:**
+### 4. 存储与数据迁移专题
+- [存储方案定版结论（权威）](docs/storage_plan.md) — OSS + ossfs 1.0 选型结论与固定参数。
+- [OSS 运行期四组件架构与排障](docs/oss_storage_architecture.md) — `csi-controller-oss`、`csi-plugin-oss`、FUSE Pod 链路与关闭丢数据风险分析。
+- [migrate-server 使用指南（LocalPath → OSS）](docs/migrate-server-guide.md) — DaemonSet 节点级数据迁移与清理。
+- [oss-migrate-server 使用指南（OSS → OSS）](docs/oss-migrate-server-guide.md) — OSS 跨前缀/跨 Bucket 同步服务。
 
-```sh
-GOWORK=off make docker-build docker-push IMG=<your-registry>/agent-deploy:tag
+### 5. 生产部署、升级与监控 Runbook
+- [离线生产部署指南](docs/offline_deployment_guide.md) — 从零搭建离线集群（OSS CSI + Ingress + Operator + API-Server；附录含 Local/NFS/ACK）。
+- [统一出站控制投产手册](docs/deploy/egress-production-runbook.md) — 首次安装 `workspace-egress` 与开启接管全步骤。
+- [v1.0.45 双集群升级投产手册](docs/deploy/v1.0.45-production-runbook.md) — HA 2 副本升级、门禁 diff checklist 与回退标准流程。
+- [Prometheus 接入手册](deploy/prometheus/README.md) & [Grafana 看板说明](deploy/grafana/README.md) — 监控抓取、指标口径与告警 PromQL。
+
+---
+
+## 开发、构建与部署速查
+
+### 环境要求
+
+- Go `v1.24.6+`（开发/单测）
+- Node.js `v20.19+`（仅修改 `web/portal/` 重新构建 `portal.html` 时需要）
+- Docker（支持 `--platform linux/amd64` 跨平台构建）
+- `kubectl` 与目标 Kubernetes 集群（离线环境节点使用 `containerd` / `ctr`）
+
+### 常用开发与测试命令
+
+```bash
+# 修改 api/v1alpha1/*_types.go 或 RBAC/CRD 标记后重新生成
+make manifests generate
+
+# 运行格式化、静态检查与全量单元测试（使用 envtest，无需外部集群）
+make fmt vet test
+
+# 仅修改前端控制台后，重新构建并嵌入 cmd/api-server/portal.html
+make portal
+
+# 从 config/default 重新生成单文件安装清单 deploy/install.yaml
+# 注意：永远修改 config/manager/manager.yaml 后再生成，不要直接手改 deploy/install.yaml
+make build-installer IMG=workspace-operator:v1.0.45
 ```
 
-> **注意**: 该镜像需要推送到您有权限访问的个人或公共镜像仓库中，确保集群节点能够拉取该镜像。
+### 构建离线镜像包（生产交付常用）
 
-**2. 在集群中安装 CRD (Custom Resource Definition):**
+`Makefile` 内置 `linux/amd64` 构建并自动 `docker save` 到 `deploy/*.tar`：
 
-```sh
-GOWORK=off make install
+```bash
+# 1. 构建并导出 Operator 镜像 -> deploy/workspace-operator.tar
+make workspace-operator VERSION=v1.0.45
+
+# 2. 构建并导出 API-Server 镜像（自动先执行 make portal；无 Node 环境可加 SKIP_PORTAL=1）-> deploy/api-server.tar
+make api-server VERSION=v1.0.42
+
+# 3. 按需构建迁移服务镜像 -> deploy/migrate-server.tar / deploy/oss-migrate-server.tar
+make migrate-server VERSION=v1.0.0
+make oss-migrate-server VERSION=v1.0.0
 ```
 
-**3. 在集群中部署 Manager 控制器，使用刚才推送的 `IMG` 镜像:**
+在离线集群节点导入镜像（**必须指定 `-n k8s.io`**，`docker load` 对 kubelet 无效）：
 
-```sh
-GOWORK=off make deploy IMG=<your-registry>/agent-deploy:tag
+```bash
+ctr -n k8s.io images import workspace-operator.tar
+ctr -n k8s.io images import api-server.tar
+ctr -n k8s.io images ls | grep -E "workspace-operator|api-server"
 ```
 
-> **注意**: 如果在部署过程中遇到 RBAC 权限错误，请确保您在集群中拥有 `cluster-admin` 权限或当前以 admin 身份登录。
+### 部署与卸载概览
 
-**4. 创建工作空间实例**
-您可以使用 `config/samples/` 中的示例 YAML 资源来测试：
+> 生产环境首次安装请按 [docs/offline_deployment_guide.md](docs/offline_deployment_guide.md) 顺序执行；版本升级前**务必先执行 `kubectl diff`** 核对 `EGRESS_ENABLED`、`EGRESS_PROTECTED_CIDRS` 与内存资源值（详见 [docs/deploy/v1.0.45-production-runbook.md](docs/deploy/v1.0.45-production-runbook.md)）。
 
-```sh
+```bash
+# 1. 部署 OSS CSI 存储底座（Secret -> Plugin -> Controller -> StorageClass）
+kubectl apply -f deploy/oss/secret.yaml
+kubectl apply -f deploy/oss/csi-plugin.yaml
+kubectl apply -f deploy/oss/csi-controller.yaml
+kubectl apply -f deploy/oss/storageclass.yaml
+
+# 2. 部署 Ingress-Nginx 网关
+kubectl apply -f deploy/ingress-deploy.yaml
+
+# 3. 部署 Workspace Operator（请先将 deploy/install.yaml 中的 __CLUSTER_PROTECTED_CIDRS__ 替换为本集群实际网段）
+kubectl apply -f deploy/install.yaml
+
+# 4. 部署 API-Server & Portal（NodePort 30000 / Ingress launcher.workspace.bocomcode）
+kubectl apply -f deploy/api-server-deploy.yaml
+
+# 5. 创建示例 Workspace 验证
 kubectl apply -k config/samples/
+kubectl get workspaces -A
 ```
 
-> **注意**: 请在应用前确保样本 manifest 中已配置符合测试环境的默认值；生产环境 `spec.storage.storageClass` 应填写 `alicloud-oss`（OSS + ossfs 1.0），并按 [docs/offline_deployment_guide.md](docs/offline_deployment_guide.md) 先完成 CSI 与 StorageClass 部署。
+开发环境快速清理：
 
----
-
-### 控制台页面（Portal）
-
-`api-server` 在 `/` 提供内置控制台，页面由 `cmd/api-server/portal.html` 嵌入。前端源码位于
-`web/portal/`，修改后执行：
-
-```sh
-make portal    # 需要 Node.js 20.19+，会重建并覆盖 cmd/api-server/portal.html
-```
-
-构建产物已提交到仓库，因此仅构建镜像时不需要 Node.js；直接使用当前 `portal.html` 即可。
-打完镜像后，页面由 `api-server` 直接在 `/` 提供（例如 NodePort `http://<节点IP>:30000/`，或 Ingress `http://launcher.workspace.bocomcode/`）。
-
-```sh
-# 构建 API Server 镜像（内嵌已提交的 portal.html）
-GOWORK=off make docker-build-api-server API_IMG=<registry>/api-server:tag
-```
-
----
-
-### 卸载清理
-
-**1. 从集群中删除已创建的工作空间实例 (CR):**
-
-```sh
+```bash
 kubectl delete -k config/samples/
-```
-
-**2. 从集群中卸载 CRD (APIs):**
-
-```sh
-GOWORK=off make uninstall
-```
-
-**3. 从集群中卸载 Manager 控制器:**
-
-```sh
-GOWORK=off make undeploy
+make undeploy
+make uninstall
 ```
 
 ---
 
-## 项目发布与分发
+## 生产排障快速入口
 
-您可以选择以下方式将此解决方案发布并分发给最终用户：
+遇到 Workspace 启动慢、卡 `Starting`、网络不通或存储异常时：
 
-### 方式一：提供单文件 YAML 部署包 (Kustomize)
-
-1. 生成包含指定镜像的单文件部署包：
-
-```sh
-GOWORK=off make build-installer IMG=<your-registry>/agent-deploy:tag
-```
-
-> **注意**: 上述命令将在 `deploy` 目录下自动生成一个 `install.yaml` 文件。该文件包含了通过 Kustomize 打包好的所有资源声明（CRD、RBAC、Deployment 等），用户无需安装其他依赖即可一键安装本项目。
-
-1. 使用部署包安装
-
-最终用户只需运行以下 `kubectl` 命令即可一键安装该项目：
-
-```sh
-kubectl apply -f https://raw.githubusercontent.com/<org>/agent-deploy/<tag or branch>/deploy/install.yaml
-```
-
-### 方式二：提供 Helm Chart 包
-
-1. 使用 Kubebuilder 的 Helm 插件生成 Chart 脚手架：
-
-```sh
-./bin/kubebuilder edit --plugins=helm/v2-alpha
-```
-
-1. 该命令会在 `dist/chart` 目录下生成 Helm Chart 结构，最终用户可以通过 Helm 从该目录或您发布的 Chart 仓库来安装：
-
-```sh
-helm install my-release ./dist/chart/ --namespace agent-system --create-namespace
-```
-
-> **注意**: 如果您后续修改了项目的配置或 API 定义，需要重新运行上述命令来同步最新的更改。另外，如果您添加了 Webhook，再次运行时需要加上 `--force` 参数，并且在执行后手动恢复之前对 `dist/chart/values.yaml` 或 `dist/chart/manager/manager.yaml` 所做的任何自定义修改。
-
----
-
-## 参与贡献
-
-欢迎对 `agent-deploy` 项目做出贡献！您可以提交 Issue、参与讨论或提交 Pull Request。
-
-- 运行 `make help` 可以查看所有可用的 Makefile 指令。
-- 更多详细信息请参阅 [Kubebuilder 官方文档](https://book.kubebuilder.io/introduction.html)。
+1. **查阅全景排障手册**：[docs/production_architecture_and_troubleshooting.md](docs/production_architecture_and_troubleshooting.md)
+2. **一键抓取停→启三段耗时与全量证据包**（调度+FUSE 挂载 vs 应用初始化+探针）：
+   ```bash
+   # 终端 1：启动实时监听
+   NS=bocomwork WS=ws-<userId> ./hack/debug-workspace-startup.sh watch
+   # 终端 2：执行停止再唤醒后，Ctrl-C 结束终端 1，再采集打包
+   NS=bocomwork WS=ws-<userId> ./hack/debug-workspace-startup.sh collect
+   ```
+3. **快速体检三板斧**：
+   ```bash
+   kubectl -n agent-deploy-system get pods -o wide                              # Operator & Egress 代理状态
+   kubectl -n default get pods -l 'app in (api-server,csi-controller-oss,csi-plugin-oss)' -o wide
+   kubectl -n bocomwork get workspaces,pods | head -n 30                        # 业务 Workspace 状态
+   ```
 
 ---
 
