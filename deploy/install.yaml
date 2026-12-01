@@ -942,7 +942,7 @@ spec:
           value: agent-deploy-system
         - name: EGRESS_PROTECTED_CIDRS
           value: __CLUSTER_PROTECTED_CIDRS__
-        image: workspace-operator:v1.0.45
+        image: workspace-operator:v1.0.46
         livenessProbe:
           httpGet:
             path: /healthz
