@@ -377,6 +377,9 @@ spec:
 ### 5.2 生产灰度与秒级回滚步骤（Phase 1）
 
 1. **零影响部署**：部署 `workspace-gateway`（4 副本，`BACKEND_SOURCE=endpointslice`）→ 确认 `/readyz` 全就绪、路由表条目数与集群 Running Workspace 数一致 → 创建静态泛域名 Ingress `workspace-unified-wildcard-ingress`。此时所有老用户仍命中各自的精确 `<ws>-ingress`，**零影响**。
+   - 镜像：联网环境 `make docker-build-workspace-gateway GATEWAY_IMG=...`；离线交付沿用现网方式 `make workspace-gateway-image VERSION=<v>` 生成 `deploy/workspace-gateway.tar`，节点 `docker load` 后把清单里的 `image:` 改成同版本号；
+   - 监控：把 [deploy/prometheus/prometheus-scrape.yaml](../deploy/prometheus/prometheus-scrape.yaml) 的 `workspace-gateway` job（或 [servicemonitor-workspace-gateway.yaml](../deploy/prometheus/servicemonitor-workspace-gateway.yaml)）接入 Prometheus，否则网关指标不会被采集（Service 已暴露 `metrics` 端口）；
+   - **外层 Nginx 按 Cookie `X-Canary` 把流量分到老集群 / 灰度集群**（见 §1.1 第 5 步），网关、泛域名 Ingress 与 Operator 开关都是**按集群**生效的：先在灰度集群完整走完 §5.2，再在老集群重复；两套集群之间没有共享状态。
 2. **单用户 / 白名单验证（`bocomwork` 内）**：
    - 挑 2~3 个测试账号 Workspace，加 annotation `ai.example.com/unified-gateway: "true"`，手动删掉它们的 `<ws>-ingress`；
    - 验证：新建/唤醒、WebIDE 页面加载、Terminal WebSocket 双向交互、SSE 流式输出、大文件上传（>10MB）、`api-server` 探活、休眠后访问返回 `503`、再次唤醒秒级恢复。
@@ -466,6 +469,7 @@ kubectl -n agent-deploy-system get networkpolicy
 | 2026-11-30 | 新增 §6.3 核实命令与记录；PDB、HPA 指标说明 | 实施前核实已在 UAT 完成 |
 | 2026-11-30 | Phase 1 代码落地：`cmd/workspace-gateway`、Operator 开关、`cmd/workspace-gateway-cleanup`、`worker-shutdown-timeout`；模块结构同步实现 | 文档与代码保持一致，清理/回滚工具共用 `BuildWorkspaceIngress` |
 | 2026-11-30 | 代码复审修订：① 就绪前先发布首张路由表；② 排空改为进程内 `--drain-delay`，删除 distroless 上必然失败的 `preStop sleep`；③ `workspacePredicate` 放行统一网关注解变化；④ 清理工具 dry-run 不等待、`--rebuild` 合并注解且强制 `--workspace-domain`；⑤ 停机共用一个截止时间；⑥ 修正失败重试的描述 | ① `/readyz` 就绪但路由表为空时会短时返回 404；② 镜像无 `sleep`；③ 单用户回滚无法自动重建；④ dry-run 50k 对象会空等 2 小时、重建会抹掉无关注解、CLI 环境无域名会重建出 `*.localhost`；⑤ 5s+50s+50s 超过 65s 的 Pod 宽限期 |
+| 2026-12-01 | 对照项目事实复核：① Service 增加 `metrics` 端口并补 Prometheus 接入配置；② Makefile 增加 `workspace-gateway-image` 离线镜像目标；③ §5.2 补充离线镜像、监控接入与"老集群 / 灰度集群各部署一套"的说明；④ `X-Forwarded-For` 链与 `X-Forwarded-Proto` 按 Go 文档在 `Rewrite` 中显式拷回；⑤ `scale_50k_plan.md` 任务包 B 状态同步 | ① 项目用 `role: endpoints` 按端口名发现，9090 未暴露则指标永不采集；② 现网靠 `deploy/*.tar` 离线交付；③ 外层 Nginx 按 `X-Canary` 分流两套集群；④ 原 `SetXForwarded()` 只拼接 `Out` 中已有的链，入站链被 ReverseProxy 剥掉导致应用看不到真实客户端 IP |
 
 ---
 

@@ -37,6 +37,35 @@ scrape_configs:
       - target_label: job
         replacement: workspace-operator
 
+  # 统一入口网关 workspace-gateway（docs/workspace_gateway_design.md）。
+  # 指标在 ops 端口(9090)，Service workspace-gateway 已把它暴露为端口名 metrics。
+  # 关键指标：workspace_gateway_requests_total{code,reason}、active_connections、
+  # route_entries、upstream_dial_errors_total、conn_limit_rejected_total、
+  # owner_mismatch_total、cache_synced。
+  - job_name: workspace-gateway
+    scheme: http
+    scrape_interval: 15s
+    scrape_timeout: 5s
+    kubernetes_sd_configs:
+      - role: endpoints
+        namespaces:
+          names:
+            - agent-deploy-system
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_service_name]
+        regex: workspace-gateway
+        action: keep
+      # 只抓 metrics(9090)；http(8080) 是数据面，没有 /metrics。
+      - source_labels: [__meta_kubernetes_endpoint_port_name]
+        regex: metrics
+        action: keep
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - target_label: job
+        replacement: workspace-gateway
+
   # 备选：role: pod。适用于你更习惯按 Pod 标签选择、或 Service 没建出来的场景。
   # 与上面的 endpoints 方案二选一，不要同时启用（否则同一实例会被抓两次，
   # 出现重复样本）。

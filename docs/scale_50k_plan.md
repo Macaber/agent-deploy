@@ -3,7 +3,7 @@
 > **适用读者**：项目负责人及后续负责具体编码实施的 AI 智能体（Agent）。  
 > **当前代码基线**：`workspace-operator:v1.0.45`（`2C / 4Gi`, `GOMEMLIMIT=3200MiB`, `EGRESS_ENABLED=true` 已写入 [install.yaml](../deploy/install.yaml) 作为现网默认路径，已合入 `feature-egress-broadcast-pacing` 与 **任务包 A** `fc599c23`）+ `api-server`（已合入 **任务包 D** `edaab1a3`，部署模板调整为 3 副本 × `4C / 4Gi`, `GOMEMLIMIT=3200MiB`）。  
 > **目标规模**：集群存量 `50,000+` Workspace（约 `45,000~48,000` 处于 `Sleeping` / `Stopped` 状态），同时在线 `2,000~5,000` 个 `Running` Workspace，早高峰瞬时并发创建 / 唤醒请求 `500~1,000` 次。
-> **当前改造进度**：✅ 任务包 A（`fc599c23`）、✅ 任务包 D（`edaab1a3`）已完成；🟡 任务包 B（设计方案 [workspace_gateway_design.md](./workspace_gateway_design.md) 已落地，代码待实施）、🟡 任务包 E（部分已合入，剩余项待完成）；⬜ 任务包 C / F / G 待实施。
+> **当前改造进度**：✅ 任务包 A（`fc599c23`）、✅ 任务包 D（`edaab1a3`）已完成；🟡 任务包 B（Phase 1 代码已落地于 `feat/workspace-gateway-xjw`，见 [workspace_gateway_design.md](./workspace_gateway_design.md)，待 Phase 0 止血后部署灰度）、🟡 任务包 E（部分已合入，剩余项待完成）；⬜ 任务包 C / F / G 待实施。
 
 ---
 
@@ -77,20 +77,21 @@
 
 ---
 
-### 🟡 任务包 B（P0 · 设计方案已定稿，代码待实施）：废除单 Workspace 独立 Ingress + 按需/去 Service 化（路由层重构）
+### 🟡 任务包 B（P0 · Phase 1 代码已落地，待部署灰度）：废除单 Workspace 独立 Ingress + 按需/去 Service 化（路由层重构）
 
 - **目标与边界**：彻底消除单 Workspace 独立 Ingress 引发的 `nginx.conf` 膨胀、`nginx -s reload` OOM 与 admission webhook `nginx -t` 10s 超时；解除 50,000 Service 耗尽 `/16` ClusterIP 池的死结。
-- **当前进度**：设计已定稿 [workspace_gateway_design.md](./workspace_gateway_design.md)（实施分支 `feat/workspace-gateway-xjw`），以下工程项按该文档 §四 分阶段落地：
+- **当前进度**：设计已定稿 [workspace_gateway_design.md](./workspace_gateway_design.md)，Phase 1 代码已在 `feat/workspace-gateway-xjw` 落地并通过单测（网关覆盖率约 60%，Operator envtest 全过），以下工程项按该文档 §四 分阶段推进：
 - **涉及文件与组件**：
-  - 新增 [`cmd/workspace-gateway/`](../cmd/workspace-gateway/)：纯 Go 统一入口网关（`router.go` 路由表快照、`source_eps.go` EndpointSlice 数据源、`source_pod.go` Pod 数据源、`proxy.go` 反向代理与限流、`metrics.go`）。
-  - 新增 [`deploy/workspace-gateway-deploy.yaml`](../deploy/workspace-gateway-deploy.yaml)：Deployment（4 副本、跨节点）、Service、PDB、只读 RBAC，以及 1 条静态泛域名 Ingress `workspace-unified-wildcard-ingress`。
-  - 新增存量 Ingress 清理 / 重建工具（`--delete` / `--rebuild`，令牌桶限速）。
-  - [internal/controller/workspace_controller.go](../internal/controller/workspace_controller.go) (`reconcileIngress`, `reconcileService`, `reconcile`) 与 [cmd/main.go](../cmd/main.go)（新增开关参数）。
+  - 新增 [`cmd/workspace-gateway/`](../cmd/workspace-gateway/)：纯 Go 统一入口网关（`router.go` 路由表快照、`source.go` EndpointSlice / Pod 双数据源 informer、`proxy.go` 反向代理与限流、`metrics.go`）。
+  - 新增 [`deploy/workspace-gateway-deploy.yaml`](../deploy/workspace-gateway-deploy.yaml)：Deployment（4 副本、跨节点）、Service（含 `metrics` 端口供 Prometheus 发现）、PDB、只读 RBAC，以及 1 条静态泛域名 Ingress `workspace-unified-wildcard-ingress`。
+  - 新增存量 Ingress 清理 / 重建工具 [`cmd/workspace-gateway-cleanup/`](../cmd/workspace-gateway-cleanup/)（`--delete` / `--rebuild`，令牌桶限速、分波、dry-run、回滚强制 `--workspace-domain`）。
+  - [internal/controller/workspace_controller.go](../internal/controller/workspace_controller.go) (`reconcileIngress`；`workspacePredicate` 放行统一网关注解变化；Ingress 规格抽到 [workspace_ingress.go](../internal/controller/workspace_ingress.go) 与清理工具共用) 与 [cmd/main.go](../cmd/main.go)（新增开关参数）。
   - [deploy/ingress-deploy.yaml](../deploy/ingress-deploy.yaml)（`worker-shutdown-timeout`、资源配置）。
+  - 监控接入：[deploy/prometheus/prometheus-scrape.yaml](../deploy/prometheus/prometheus-scrape.yaml) 的 `workspace-gateway` job 与 [servicemonitor-workspace-gateway.yaml](../deploy/prometheus/servicemonitor-workspace-gateway.yaml)；离线镜像用 `make workspace-gateway-image VERSION=<v>`。
 - **详细实现设计（以设计文档为准，此处只列工程项）**：
   - [ ] 0. **Phase 0 止血（硬前提）**：处理 `ingress-nginx-admission` webhook 10s 超时（`failurePolicy: Fail` 时连泛域名 Ingress 都会被拒绝），配置 `worker-shutdown-timeout`。验收：手动创建一个测试 Ingress 成功。
-  - [ ] 1. **Phase 1 · 网关**：`cmd/workspace-gateway`，默认 `--backend-source=endpointslice`（读现有 Service 的 EndpointSlice，直连 PodIP，存量 Service 不动）；按 `Host` 解析 `<wsName>`；不存在返 404、未就绪返 `503 + Retry-After`、不返回 401/403；按 wsName 限并发连接；Owner/Cookie 校验先观测后强制；readiness 等 informer 同步；WS/SSE 零缓冲。
-  - [ ] 2. **Phase 1 · Operator**：`--disable-per-workspace-ingress`、`--unified-gateway-namespaces`、单实例 annotation `ai.example.com/unified-gateway`；命中后 `reconcileIngress` 直接返回 `getWorkspaceHost(ws.Name)`，`ws.Status.Endpoint` 不变。
+  - [x] 1. **Phase 1 · 网关**（代码 `4e9a202` + 复审修复 `56be599`）：`cmd/workspace-gateway`，默认 `--backend-source=endpointslice`（读现有 Service 的 EndpointSlice，直连 PodIP，存量 Service 不动）；按 `Host` 解析 `<wsName>`；不存在返 404、未就绪返 `503 + Retry-After`、不返回 401/403；按 wsName 限并发连接；Owner/Cookie 校验先观测后强制；readiness 等路由表发布；WS/SSE 零缓冲。
+  - [x] 2. **Phase 1 · Operator**（代码同上）：`--disable-per-workspace-ingress`、`--unified-gateway-namespaces`、单实例 annotation `ai.example.com/unified-gateway`；命中后 `reconcileIngress` 直接返回 `getWorkspaceHost(ws.Name)`，`ws.Status.Endpoint` 不变；注解增删会触发 reconcile，单用户回滚自动重建。
   - [ ] 3. **Phase 1 · 灰度与存量迁移**：泛域名 Ingress 利用 nginx 精确匹配优先实现零影响部署 → annotation 单用户灰度 → 新用户全量 → 存量 `<ws>-ingress` 分波限速清理（每波约 2,000 个、间隔 5 分钟、先休眠后在线、低峰执行）。
   - [ ] 4. **Phase 2 · 去 Service 化**：确认无旁路直连 `<ws>-svc` 后，网关切 `--backend-source=pod`，再开启 `--disable-per-workspace-service` 并限速清理存量 Service（先清 Ingress 再清 Service）；若有旁路依赖则退回仅活跃态 Headless Service。
 - **注意事项**：

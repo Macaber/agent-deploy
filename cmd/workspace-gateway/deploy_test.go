@@ -20,7 +20,7 @@ func TestDeployManifestNeverCarriesWorkspacePolicyLabels(t *testing.T) {
 		t.Fatalf("read %s: %v", deployManifest, err)
 	}
 	documents := strings.Split(string(raw), "\n---")
-	sawGateway, sawWildcardIngress, sawPDB := false, false, false
+	sawGateway, sawWildcardIngress, sawPDB, sawMetricsPort := false, false, false, false
 	for _, doc := range documents {
 		if strings.TrimSpace(doc) == "" {
 			continue
@@ -113,9 +113,20 @@ func TestDeployManifestNeverCarriesWorkspacePolicyLabels(t *testing.T) {
 			}
 		case kind == "PodDisruptionBudget" && name == "workspace-gateway":
 			sawPDB = true
+		case kind == "Service" && name == "workspace-gateway":
+			// deploy/prometheus discovers targets by Service port name; the
+			// gateway's /metrics lives on the ops port and must be reachable
+			// through the Service or it is silently never scraped.
+			spec := obj["spec"].(map[string]any)
+			for _, raw := range spec["ports"].([]any) {
+				port := raw.(map[string]any)
+				if port["name"] == "metrics" && port["targetPort"] == "ops" && port["port"] == float64(9090) {
+					sawMetricsPort = true
+				}
+			}
 		}
 	}
-	if !sawGateway || !sawWildcardIngress || !sawPDB {
-		t.Errorf("manifest must contain the gateway Deployment, wildcard Ingress and PDB (got %v/%v/%v)", sawGateway, sawWildcardIngress, sawPDB)
+	if !sawGateway || !sawWildcardIngress || !sawPDB || !sawMetricsPort {
+		t.Errorf("manifest must contain the gateway Deployment, wildcard Ingress, PDB and Service metrics port (got %v/%v/%v/%v)", sawGateway, sawWildcardIngress, sawPDB, sawMetricsPort)
 	}
 }

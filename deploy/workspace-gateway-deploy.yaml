@@ -169,6 +169,12 @@ spec:
       port: 8080
       targetPort: http
       protocol: TCP
+    # Prometheus discovers targets through Service endpoints (deploy/prometheus/
+    # uses role: endpoints + port name), so the ops port must be exposed here.
+    - name: metrics
+      port: 9090
+      targetPort: ops
+      protocol: TCP
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

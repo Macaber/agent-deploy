@@ -1,0 +1,33 @@
+# workspace-gateway 的 ServiceMonitor（Prometheus Operator 场景）。
+# 与 servicemonitor.yaml 的注意事项相同：namespace 要能被 Prometheus 看到，
+# metadata.labels 要命中 Prometheus CR 的 serviceMonitorSelector。
+#
+# 指标含义见 docs/workspace_gateway_design.md；告警建议：
+#   - sum(rate(workspace_gateway_requests_total{code=~"5.."}[5m])) by (reason) 持续 > 0
+#   - workspace_gateway_cache_synced == 0 持续 1m（路由表未就绪，所有唤醒都会卡住）
+#   - workspace_gateway_upstream_dial_errors_total 持续增长（后端 Pod 不可达）
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: workspace-gateway
+  namespace: monitoring
+  labels:
+  # ⚠️ 改成你的 Prometheus CR 的 serviceMonitorSelector 要求的标签。
+    release: prometheus
+spec:
+  namespaceSelector:
+    matchNames:
+      - agent-deploy-system
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: workspace-gateway
+  endpoints:
+    # Service 端口名 metrics(9090 → ops)。http(8080) 是数据面端口，没有 /metrics。
+    - port: metrics
+      path: /metrics
+      scheme: http
+      interval: 15s
+      scrapeTimeout: 5s
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_name]
+          targetLabel: pod

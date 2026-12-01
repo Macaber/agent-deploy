@@ -175,6 +175,13 @@ workspace-operator: ## Build workspace-operator:<VERSION> (linux/amd64) and save
 	$(CONTAINER_TOOL) save -o $(IMAGE_DIR)/workspace-operator.tar workspace-operator:$(VERSION)
 	@echo ">> built workspace-operator:$(VERSION) -> $(IMAGE_DIR)/workspace-operator.tar"
 
+.PHONY: workspace-gateway-image
+workspace-gateway-image: ## Build workspace-gateway:<VERSION> (linux/amd64) and save to deploy/workspace-gateway.tar
+	$(CONTAINER_TOOL) build --platform $(PLATFORM) -f Dockerfile.workspace-gateway -t workspace-gateway:$(VERSION) .
+	@mkdir -p $(IMAGE_DIR)
+	$(CONTAINER_TOOL) save -o $(IMAGE_DIR)/workspace-gateway.tar workspace-gateway:$(VERSION)
+	@echo ">> built workspace-gateway:$(VERSION) -> $(IMAGE_DIR)/workspace-gateway.tar"
+
 .PHONY: api-server
 # api-server embeds cmd/api-server/portal.html (a prebuilt Vite bundle). Rebuild
 # the frontend first so the image never ships a stale portal. Skip with
