@@ -33,7 +33,7 @@ type options struct {
 	maxBodyBytes                                                 int64
 	enforceOwner                                                 bool
 	dialTimeout, readHeaderTimeout, idleTimeout                  time.Duration
-	rebuildDelay, resync, shutdownGrace                          time.Duration
+	rebuildDelay, resync, drainDelay, shutdownGrace              time.Duration
 }
 
 func envOr(key, fallback string) string {
@@ -70,6 +70,9 @@ func main() {
 	flag.DurationVar(&opts.idleTimeout, "idle-timeout", 24*time.Hour, "HTTP server IdleTimeout (keep-alive).")
 	flag.DurationVar(&opts.rebuildDelay, "rebuild-delay", 50*time.Millisecond, "Debounce window that coalesces informer events into one route table rebuild.")
 	flag.DurationVar(&opts.resync, "resync-period", 15*time.Minute, "Informer resync period.")
+	flag.DurationVar(&opts.drainDelay, "drain-delay", 5*time.Second,
+		"How long to keep serving after SIGTERM before the listener closes, so the load balancer can drop this replica first. "+
+			"The image is distroless (no sleep binary), so the delay lives here instead of a preStop hook.")
 	flag.DurationVar(&opts.shutdownGrace, "shutdown-grace", 50*time.Second, "How long to wait for in-flight and hijacked connections on shutdown.")
 	flag.Float64Var(&kubeQPS, "kube-api-qps", 50, "Maximum QPS to the API server from this gateway.")
 	flag.IntVar(&kubeBurst, "kube-api-burst", 100, "Maximum burst for throttle to the API server.")
@@ -173,7 +176,7 @@ func parseNamespaces(raw string) []string {
 func serve(ctx context.Context, cfg *rest.Config, opts *options) error {
 	metrics := NewMetrics()
 	store := newRouteStore(opts.domain, opts.defaultNamespace, opts.rebuildDelay, metrics)
-	_, synced, stopped, err := startInformers(ctx, cfg, opts.backendSource, opts.namespaces, opts.resync, store)
+	synced, stopped, err := startInformers(ctx, cfg, opts.backendSource, opts.namespaces, opts.resync, store)
 	if err != nil {
 		return err
 	}
@@ -225,7 +228,7 @@ func serve(ctx context.Context, cfg *rest.Config, opts *options) error {
 	}()
 	slog.Info("workspace-gateway listening", "listen", opts.listenAddr, "ops", opts.opsAddr, "backend-source", opts.backendSource, "domain", opts.domain)
 
-	waitShutdown := func() error { return shutdown(&draining, mainSrv, opsSrv, proxy, opts.shutdownGrace) }
+	waitShutdown := func() error { return shutdown(&draining, mainSrv, opsSrv, proxy, opts.drainDelay, opts.shutdownGrace) }
 	select {
 	case ok := <-synced:
 		if !ok {
@@ -238,6 +241,10 @@ func serve(ctx context.Context, cfg *rest.Config, opts *options) error {
 	case <-ctx.Done():
 		return waitShutdown()
 	}
+	// Publish the first snapshot before turning ready: an empty table would
+	// answer 404 for perfectly valid Workspaces, and /readyz must not be
+	// green until the table is populated.
+	store.rebuild()
 	store.SetSynced(true)
 	go store.Run(ctx)
 	slog.Info("route table ready", "entries", store.Table().Len(), "ready", store.Table().ReadyEntries())
@@ -252,24 +259,29 @@ func serve(ctx context.Context, cfg *rest.Config, opts *options) error {
 	}
 }
 
-// shutdown flips readiness first so the load balancer stops sending new
-// requests, then drains. http.Server.Shutdown never waits for hijacked
-// (WebSocket) connections, so the remaining grace period is spent waiting
-// for them explicitly.
-func shutdown(draining *atomic.Bool, mainSrv, opsSrv *http.Server, proxy *Proxy, grace time.Duration) error {
+// shutdown flips readiness first and keeps serving for drainDelay so the
+// load balancer can drop this replica, then closes the listener and drains.
+// http.Server.Shutdown never waits for hijacked (WebSocket) connections, so
+// the remaining grace period is spent waiting for them explicitly. The ops
+// server stays up during the drain so /readyz answers 503 instead of
+// connection refused, and is the last thing to go.
+func shutdown(draining *atomic.Bool, mainSrv, opsSrv *http.Server, proxy *Proxy, drainDelay, grace time.Duration) error {
 	draining.Store(true)
-	slog.Info("draining", "grace", grace.String())
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), grace)
+	slog.Info("draining", "delay", drainDelay.String(), "grace", grace.String())
+	time.Sleep(drainDelay)
+	// One deadline for the listener drain and the hijacked-connection wait, so
+	// the total stays within terminationGracePeriodSeconds.
+	deadline := time.Now().Add(grace)
+	shutdownCtx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
-	if err := opsSrv.Shutdown(shutdownCtx); err != nil {
-		slog.Warn("operations server shutdown", "error", err.Error())
-	}
 	if err := mainSrv.Shutdown(shutdownCtx); err != nil {
 		slog.Warn("proxy server shutdown", "error", err.Error())
 	}
-	deadline := time.Now().Add(grace)
 	for proxy.ActiveConnections() > 0 && time.Now().Before(deadline) {
 		time.Sleep(500 * time.Millisecond)
+	}
+	if err := opsSrv.Shutdown(context.Background()); err != nil {
+		slog.Warn("operations server shutdown", "error", err.Error())
 	}
 	slog.Info("shutdown complete", "active_connections", proxy.ActiveConnections())
 	return nil

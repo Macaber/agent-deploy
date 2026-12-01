@@ -166,6 +166,35 @@ func TestHostAmbiguityResolvedByDefaultNamespace(t *testing.T) {
 	}
 }
 
+// rebuild iterates a Go map, so the insertion order of the namespaces is
+// random. The default-namespace rule must hold for every order.
+func TestAmbiguityResolutionIsOrderIndependent(t *testing.T) {
+	s := newRouteStore("bocomcode", "bocomwork", time.Hour, NewMetrics())
+	for _, ns := range []string{"ns-a", "ns-b", "ns-c", "bocomwork"} {
+		s.UpsertWorkspaceAny(testWorkspace(ns, "ws-dup", ns))
+	}
+	for i := 0; i < 300; i++ {
+		s.rebuild()
+		e, reason := s.Table().LookupHost("ws-dup.bocomcode")
+		if reason != reasonBackendNotReady || e == nil || e.Namespace != "bocomwork" {
+			t.Fatalf("iteration %d: default namespace must always win, got (%+v, %q)", i, e, reason)
+		}
+		if s.Table().AmbiguousNames() != 0 || s.Table().Len() != 4 {
+			t.Fatalf("iteration %d: ambiguous=%d len=%d, want 0/4", i, s.Table().AmbiguousNames(), s.Table().Len())
+		}
+	}
+
+	// Once the default-namespace copy disappears, three non-default copies are
+	// not routable by host regardless of order.
+	s.DeleteWorkspaceAny(testWorkspace("bocomwork", "ws-dup", "bocomwork"))
+	for i := 0; i < 300; i++ {
+		s.rebuild()
+		if e, reason := s.Table().LookupHost("ws-dup.bocomcode"); e != nil || reason != reasonHostAmbiguous {
+			t.Fatalf("iteration %d: got (%+v, %q), want host-ambiguous", i, e, reason)
+		}
+	}
+}
+
 func TestPodSourcePrefersNewestReadyAndGuardsIPReuse(t *testing.T) {
 	s := newRouteStore("bocomcode", "bocomwork", time.Hour, NewMetrics())
 	s.UpsertWorkspaceAny(testWorkspace("bocomwork", "ws-a", "a"))

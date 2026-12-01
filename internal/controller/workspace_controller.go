@@ -2179,7 +2179,15 @@ func workspacePredicate() predicate.Predicate {
 			if !maps.Equal(oldWs.Labels, newWs.Labels) {
 				return true
 			}
-			// 5. LastActiveTime changed (e.g. resumed/woken up via API)
+			// 5. The unified-gateway grey switch changed: removing the
+			// annotation must rebuild <ws>-ingress promptly, adding it must
+			// stop the operator from touching the Ingress. Only this key is
+			// compared so kubectl apply's last-applied-configuration churn
+			// does not reconcile every Workspace.
+			if oldWs.Annotations[UnifiedGatewayAnnotation] != newWs.Annotations[UnifiedGatewayAnnotation] {
+				return true
+			}
+			// 6. LastActiveTime changed (e.g. resumed/woken up via API)
 			oldActive := oldWs.Status.LastActiveTime
 			newActive := newWs.Status.LastActiveTime
 			if (oldActive == nil) != (newActive == nil) {

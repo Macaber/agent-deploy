@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"sigs.k8s.io/yaml"
 )
@@ -68,6 +69,32 @@ func TestDeployManifestNeverCarriesWorkspacePolicyLabels(t *testing.T) {
 			}
 			if c["readinessProbe"] == nil || c["livenessProbe"] == nil {
 				t.Error("gateway container must define readiness and liveness probes")
+			}
+			// The image is distroless: a preStop `sleep` can never run there,
+			// so the drain delay must live in the binary (--drain-delay), and
+			// drain + shutdown grace must fit inside the pod grace period.
+			if lifecycle, _ := c["lifecycle"].(map[string]any); lifecycle != nil {
+				if _, hasPreStop := lifecycle["preStop"]; hasPreStop {
+					t.Error("gateway container must not rely on a preStop hook (distroless has no shell or sleep)")
+				}
+			}
+			flagDuration := func(name string) time.Duration {
+				for _, a := range c["args"].([]any) {
+					s, _ := a.(string)
+					if strings.HasPrefix(s, "--"+name+"=") {
+						d, err := time.ParseDuration(strings.TrimPrefix(s, "--"+name+"="))
+						if err != nil {
+							t.Errorf("invalid --%s value %q: %v", name, s, err)
+						}
+						return d
+					}
+				}
+				t.Errorf("gateway container must pass --%s explicitly", name)
+				return 0
+			}
+			grace, _ := pod["terminationGracePeriodSeconds"].(float64)
+			if total := flagDuration("drain-delay") + flagDuration("shutdown-grace"); total >= time.Duration(grace*float64(time.Second)) {
+				t.Errorf("drain-delay + shutdown-grace = %s, must stay below terminationGracePeriodSeconds = %vs", total, grace)
 			}
 		case kind == "Ingress" && name == "workspace-unified-wildcard-ingress":
 			sawWildcardIngress = true

@@ -11,17 +11,19 @@
 //	workspace-gateway-cleanup --delete --phases=Running,Starting,Pending,Failed
 //
 //	# Rollback: recreate the Ingresses of online Workspaces first
-//	workspace-gateway-cleanup --rebuild --phases=Running,Starting,Pending
+//	workspace-gateway-cleanup --rebuild --phases=Running,Starting,Pending --workspace-domain=bocomcode
 package main
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"os/signal"
-	"sort"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -106,7 +108,7 @@ func main() {
 
 	namespaces := stringSet(opts.namespace)
 	phases := stringSet(opts.phases)
-	limiter := rate.NewLimiter(rate.Limit(opts.qps), maxInt(1, int(opts.qps)))
+	limiter := rate.NewLimiter(rate.Limit(opts.qps), max(1, int(opts.qps)))
 
 	var summary migrationSummary
 	if opts.doDelete {
@@ -223,12 +225,7 @@ func deleteIngresses(ctx context.Context, cli client.Client, opts *options, name
 	}
 
 	ingresses := &networkingv1.IngressList{}
-	listOpts := []client.ListOption{client.MatchingLabels{"app": "workspace"}}
-	if len(namespaces) == 1 {
-		for ns := range namespaces {
-			listOpts = append(listOpts, client.InNamespace(ns))
-		}
-	}
+	listOpts := append([]client.ListOption{client.MatchingLabels{"app": "workspace"}}, namespaceListOptions(namespaces)...)
 	if err := cli.List(ctx, ingresses, listOpts...); err != nil {
 		return summary, fmt.Errorf("list Ingresses: %w", err)
 	}
@@ -249,12 +246,11 @@ func deleteIngresses(ctx context.Context, cli client.Client, opts *options, name
 		}
 		candidates = append(candidates, candidate{ing: ing, phase: phase})
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		ri, rj := deleteRank(candidates[i].phase), deleteRank(candidates[j].phase)
-		if ri != rj {
-			return ri < rj
+	slices.SortFunc(candidates, func(a, b candidate) int {
+		if c := cmp.Compare(deleteRank(a.phase), deleteRank(b.phase)); c != 0 {
+			return c
 		}
-		return candidates[i].ing.Name < candidates[j].ing.Name
+		return cmp.Compare(a.ing.Namespace+"/"+a.ing.Name, b.ing.Namespace+"/"+b.ing.Name)
 	})
 	slog.Info("delete plan", "candidates", len(candidates), "dry_run", opts.dryRun)
 
@@ -280,9 +276,9 @@ func deleteIngresses(ctx context.Context, cli client.Client, opts *options, name
 		if done%250 == 0 {
 			slog.Info("delete progress", "done", done, "total", len(candidates), "phase", c.phase)
 		}
-		if opts.batchLimit > 0 && done%opts.batchLimit == 0 && done < len(candidates) {
+		if reachedBatchBoundary(opts, done, len(candidates)) {
 			slog.Info("batch complete, pausing before next wave", "deleted", done, "pause", opts.batchInterval.String())
-			if !sleepCtx(ctx, opts.batchInterval) {
+			if !pauseBetweenBatches(ctx, opts) {
 				return summary, ctx.Err()
 			}
 		}
@@ -293,12 +289,7 @@ func deleteIngresses(ctx context.Context, cli client.Client, opts *options, name
 func rebuildIngresses(ctx context.Context, cli client.Client, scheme *runtime.Scheme, opts *options, namespaces, phases map[string]struct{}, limiter *rate.Limiter) (migrationSummary, error) {
 	var summary migrationSummary
 	workspaces := &aiv1alpha1.WorkspaceList{}
-	listOpts := []client.ListOption{}
-	if len(namespaces) == 1 {
-		for ns := range namespaces {
-			listOpts = append(listOpts, client.InNamespace(ns))
-		}
-	}
+	listOpts := namespaceListOptions(namespaces)
 	if err := cli.List(ctx, workspaces, listOpts...); err != nil {
 		return summary, fmt.Errorf("list Workspaces: %w", err)
 	}
@@ -311,12 +302,11 @@ func rebuildIngresses(ctx context.Context, cli client.Client, scheme *runtime.Sc
 		}
 		selected = append(selected, ws)
 	}
-	sort.Slice(selected, func(i, j int) bool {
-		ri, rj := rebuildRank(selected[i].Status.Phase), rebuildRank(selected[j].Status.Phase)
-		if ri != rj {
-			return ri < rj
+	slices.SortFunc(selected, func(a, b aiv1alpha1.Workspace) int {
+		if c := cmp.Compare(rebuildRank(a.Status.Phase), rebuildRank(b.Status.Phase)); c != 0 {
+			return c
 		}
-		return selected[i].Namespace+"/"+selected[i].Name < selected[j].Namespace+"/"+selected[j].Name
+		return cmp.Compare(a.Namespace+"/"+a.Name, b.Namespace+"/"+b.Name)
 	})
 	slog.Info("rebuild plan", "candidates", len(selected), "dry_run", opts.dryRun)
 
@@ -351,11 +341,8 @@ func rebuildIngresses(ctx context.Context, cli client.Client, scheme *runtime.Sc
 			summary.failed++
 			slog.Error("failed to read Ingress", "workspace", ws.Namespace+"/"+ws.Name, "error", err.Error())
 			continue
-		case ingressNeedsUpdate(current, desired):
+		case mergeIngress(current, desired):
 			action = "update"
-			current.Labels = desired.Labels
-			current.Annotations = desired.Annotations
-			current.Spec = desired.Spec
 		default:
 			summary.skipped++
 			continue
@@ -382,9 +369,9 @@ func rebuildIngresses(ctx context.Context, cli client.Client, scheme *runtime.Sc
 		if done%250 == 0 {
 			slog.Info("rebuild progress", "done", done, "total", len(selected))
 		}
-		if opts.batchLimit > 0 && done%opts.batchLimit == 0 && done < len(selected) {
+		if reachedBatchBoundary(opts, done, len(selected)) {
 			slog.Info("batch complete, pausing before next wave", "rebuilt", done, "pause", opts.batchInterval.String())
-			if !sleepCtx(ctx, opts.batchInterval) {
+			if !pauseBetweenBatches(ctx, opts) {
 				return summary, ctx.Err()
 			}
 		}
@@ -392,15 +379,37 @@ func rebuildIngresses(ctx context.Context, cli client.Client, scheme *runtime.Sc
 	return summary, nil
 }
 
-func ingressNeedsUpdate(current, desired *networkingv1.Ingress) bool {
-	return !equality.Semantic.DeepEqual(current.Labels, desired.Labels) ||
-		!equality.Semantic.DeepEqual(current.Annotations, desired.Annotations) ||
-		!equality.Semantic.DeepEqual(current.Spec, desired.Spec)
+// mergeIngress applies the desired state onto the existing Ingress exactly
+// like the operator's reconcileIngress: labels are replaced (they are derived
+// from the Workspace), the expected annotations are merged so unrelated
+// annotations (cert-manager, custom tooling) survive, and the spec is
+// replaced. It reports whether anything changed.
+func mergeIngress(current, desired *networkingv1.Ingress) bool {
+	needsUpdate := false
+	if !maps.Equal(current.Labels, desired.Labels) {
+		current.Labels = desired.Labels
+		needsUpdate = true
+	}
+	if current.Annotations == nil {
+		current.Annotations = make(map[string]string, len(desired.Annotations))
+		needsUpdate = true
+	}
+	for k, v := range desired.Annotations {
+		if current.Annotations[k] != v {
+			current.Annotations[k] = v
+			needsUpdate = true
+		}
+	}
+	if !equality.Semantic.DeepEqual(current.Spec, desired.Spec) {
+		current.Spec = desired.Spec
+		needsUpdate = true
+	}
+	return needsUpdate
 }
 
 func listWorkspacePhases(ctx context.Context, cli client.Client, namespaces map[string]struct{}) (map[string]aiv1alpha1.WorkspacePhase, error) {
 	list := &aiv1alpha1.WorkspaceList{}
-	if err := cli.List(ctx, list); err != nil {
+	if err := cli.List(ctx, list, namespaceListOptions(namespaces)...); err != nil {
 		return nil, err
 	}
 	out := make(map[string]aiv1alpha1.WorkspacePhase, len(list.Items))
@@ -455,6 +464,33 @@ func rebuildRank(phase aiv1alpha1.WorkspacePhase) int {
 	}
 }
 
+// namespaceListOptions scopes a List to a single namespace. With zero or
+// several namespaces the caller lists cluster-wide and filters itself.
+func namespaceListOptions(namespaces map[string]struct{}) []client.ListOption {
+	if len(namespaces) != 1 {
+		return nil
+	}
+	for ns := range namespaces {
+		return []client.ListOption{client.InNamespace(ns)}
+	}
+	return nil
+}
+
+// reachedBatchBoundary reports whether the wave just finished a batch and
+// more items remain.
+func reachedBatchBoundary(opts *options, done, total int) bool {
+	return opts.batchLimit > 0 && done%opts.batchLimit == 0 && done < total
+}
+
+// pauseBetweenBatches waits between waves. A dry run has no impact on the
+// cluster, so it never waits.
+func pauseBetweenBatches(ctx context.Context, opts *options) bool {
+	if opts.dryRun {
+		return true
+	}
+	return sleepCtx(ctx, opts.batchInterval)
+}
+
 func sleepCtx(ctx context.Context, d time.Duration) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()
@@ -464,11 +500,4 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

@@ -21,7 +21,9 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -135,6 +137,13 @@ func main() {
 	unifiedGatewayNS := parseNamespaceSet(unifiedGatewayNamespaces)
 	if len(globalAllowedNamespaces) > 0 {
 		setupLog.Info("Controller-wide NetworkPolicy egress exceptions enabled", "rules", len(globalAllowedNamespaces))
+	}
+	if disablePerWorkspaceIngress {
+		scope := "all namespaces"
+		if len(unifiedGatewayNS) > 0 {
+			scope = strings.Join(slices.Sorted(maps.Keys(unifiedGatewayNS)), ",")
+		}
+		setupLog.Info("Per-Workspace Ingress disabled: workspace-gateway serves these Workspaces", "namespaces", scope)
 	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled

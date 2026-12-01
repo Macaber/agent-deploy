@@ -35,19 +35,14 @@ func gatewayScheme() (*runtime.Scheme, error) {
 	return s, nil
 }
 
-// informerSet is the running informer cache.
-type informerSet struct {
-	cache cache.Cache
-}
-
 // startInformers registers the event handlers before the initial LIST starts,
 // launches the cache and returns a channel that reports the initial sync
 // result once, plus a channel that receives an error if the cache stops
 // unexpectedly afterwards.
-func startInformers(ctx context.Context, cfg *rest.Config, source string, namespaces []string, resync time.Duration, store *routeStore) (*informerSet, <-chan bool, <-chan error, error) {
+func startInformers(ctx context.Context, cfg *rest.Config, source string, namespaces []string, resync time.Duration, store *routeStore) (<-chan bool, <-chan error, error) {
 	scheme, err := gatewayScheme()
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to build scheme: %w", err)
+		return nil, nil, fmt.Errorf("failed to build scheme: %w", err)
 	}
 
 	wsSelector := labels.SelectorFromSet(labels.Set{workspaceAppLabel: workspaceAppValue})
@@ -61,7 +56,7 @@ func startInformers(ctx context.Context, cfg *rest.Config, source string, namesp
 	case backendPod:
 		secondary = &corev1.Pod{}
 	default:
-		return nil, nil, nil, fmt.Errorf("unknown --backend-source %q (want %q or %q)", source, backendEndpointSlice, backendPod)
+		return nil, nil, fmt.Errorf("unknown --backend-source %q (want %q or %q)", source, backendEndpointSlice, backendPod)
 	}
 	byObject[secondary] = cache.ByObject{Label: wsSelector}
 
@@ -80,24 +75,24 @@ func startInformers(ctx context.Context, cfg *rest.Config, source string, namesp
 
 	crCache, err := cache.New(cfg, opts)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to create informer cache: %w", err)
+		return nil, nil, fmt.Errorf("failed to create informer cache: %w", err)
 	}
 
 	wsInformer, err := crCache.GetInformer(ctx, &aiv1alpha1.Workspace{})
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to get Workspace informer: %w", err)
+		return nil, nil, fmt.Errorf("failed to get Workspace informer: %w", err)
 	}
 	if _, err := wsInformer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
 		AddFunc:    store.UpsertWorkspaceAny,
 		UpdateFunc: func(_, newObj any) { store.UpsertWorkspaceAny(newObj) },
 		DeleteFunc: store.DeleteWorkspaceAny,
 	}); err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to register Workspace handler: %w", err)
+		return nil, nil, fmt.Errorf("failed to register Workspace handler: %w", err)
 	}
 
 	secInformer, err := crCache.GetInformer(ctx, secondary)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to get %T informer: %w", secondary, err)
+		return nil, nil, fmt.Errorf("failed to get %T informer: %w", secondary, err)
 	}
 	var secHandler toolscache.ResourceEventHandler
 	switch secondary.(type) {
@@ -115,7 +110,7 @@ func startInformers(ctx context.Context, cfg *rest.Config, source string, namesp
 		}
 	}
 	if _, err := secInformer.AddEventHandler(secHandler); err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to register %T handler: %w", secondary, err)
+		return nil, nil, fmt.Errorf("failed to register %T handler: %w", secondary, err)
 	}
 
 	// cache.Cache.Start blocks until ctx is cancelled, so it runs in the
@@ -128,7 +123,7 @@ func startInformers(ctx context.Context, cfg *rest.Config, source string, namesp
 	}()
 	synced := make(chan bool, 1)
 	go func() { synced <- crCache.WaitForCacheSync(ctx) }()
-	return &informerSet{cache: crCache}, synced, stopped, nil
+	return synced, stopped, nil
 }
 
 // stripForCache is the informer transform: it keeps only the fields the router

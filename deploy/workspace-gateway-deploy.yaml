@@ -70,8 +70,12 @@ spec:
         app.kubernetes.io/component: gateway
     spec:
       serviceAccountName: workspace-gateway
-      # New requests get 0 errors thanks to preStop + readiness flip; existing
-      # WebSocket/SSE connections are cut when the grace period ends and rely
+      # On SIGTERM the binary flips readiness, keeps serving for --drain-delay
+      # (5s) so the Service drops this replica, then closes the listener and
+      # waits up to --shutdown-grace (50s) for in-flight and WebSocket
+      # connections. 5s + 50s must stay below this grace period. There is no
+      # preStop hook on purpose: the image is distroless and has no `sleep`.
+      # Long-lived connections still open when the grace ends are cut and rely
       # on client reconnect (design R6).
       terminationGracePeriodSeconds: 65
       topologySpreadConstraints:
@@ -98,6 +102,7 @@ spec:
             - --max-body-mb=100
             - --upstream-attempts=3
             - --upstream-dial-timeout=10s
+            - --drain-delay=5s
             - --shutdown-grace=50s
             # Start in observe mode; flip to true once owner_mismatch_total
             # has stayed at zero for the grey-release period.
@@ -135,10 +140,6 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 2
             failureThreshold: 3
-          lifecycle:
-            preStop:
-              exec:
-                command: ["sleep", "5"]
           resources:
             requests:
               cpu: 500m

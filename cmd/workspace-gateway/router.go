@@ -29,6 +29,7 @@ const (
 	reasonConnLimit       = "ws-conn-limit"
 	reasonUpstreamError   = "upstream-error"
 	reasonBodyTooLarge    = "body-too-large"
+	reasonClientClosed    = "client-closed"
 )
 
 const (

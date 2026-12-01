@@ -176,6 +176,8 @@ func TestPassthroughPreservesHostPathAndHeaders(t *testing.T) {
 		req.Header.Set("OA", "u1")
 		req.Header.Set("X-Canary", "new")
 		req.Header.Set("X-Gateway-Reason", "spoofed")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-For", "203.0.113.7")
 	})
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -197,14 +199,40 @@ func TestPassthroughPreservesHostPathAndHeaders(t *testing.T) {
 	if got.Header.Get("Cookie") != "oa=u1; WorkspaceUser=u1" || got.Header.Get("OA") != "u1" || got.Header.Get("X-Canary") != "new" {
 		t.Errorf("headers not forwarded verbatim: %v", got.Header)
 	}
-	if got.Header.Get("X-Forwarded-Proto") != "http" || !strings.Contains(got.Header.Get("X-Forwarded-For"), "127.0.0.1") {
-		t.Errorf("X-Forwarded-* missing: %v", got.Header)
+	if !strings.Contains(got.Header.Get("X-Forwarded-For"), "127.0.0.1") {
+		t.Errorf("X-Forwarded-For missing: %v", got.Header)
+	}
+	// The client's scheme and the chain reported by the outer proxy survive.
+	if got.Header.Get("X-Forwarded-Proto") != "https" {
+		t.Errorf("X-Forwarded-Proto = %q, want the scheme reported by the outer proxy", got.Header.Get("X-Forwarded-Proto"))
+	}
+	if !strings.HasPrefix(got.Header.Get("X-Forwarded-For"), "203.0.113.7, ") {
+		t.Errorf("X-Forwarded-For chain lost the outer proxy's entry: %q", got.Header.Get("X-Forwarded-For"))
 	}
 	if got.Header.Get("X-Gateway-Reason") != "" {
 		t.Error("X-Gateway-Reason must not leak to the backend")
 	}
 	if resp.Header.Get("X-Gateway-Reason") != "" {
 		t.Error("X-Gateway-Reason leaked to the client on a successful response")
+	}
+}
+
+// Without an outer proxy the gateway reports its own scheme (http).
+func TestForwardedProtoDefaultsToHTTP(t *testing.T) {
+	var got *http.Request
+	backendSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Clone(r.Context())
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer backendSrv.Close()
+	p, _ := newTestProxy(t, "bocomcode", []*RouteEntry{entry("ws-u1", backendFromServer(t, backendSrv), true)}, nil)
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+
+	resp := getWithHost(t, srv, "ws-u1.bocomcode", "/", nil)
+	resp.Body.Close()
+	if got == nil || got.Header.Get("X-Forwarded-Proto") != "http" {
+		t.Fatalf("X-Forwarded-Proto = %q, want http", got.Header.Get("X-Forwarded-Proto"))
 	}
 }
 

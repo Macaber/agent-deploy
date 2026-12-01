@@ -80,7 +80,7 @@ Service <wsName>-svc（ClusterIP:80 → targetPort "http"）→ Workspace Pod :<
 | **流式零缓冲（SSE）** | `proxy-buffering: "off"`（[`workspace_controller.go:1831`](../internal/controller/workspace_controller.go#L1831)） | `httputil.ReverseProxy{FlushInterval: -1}` 立即刷出；响应保留 `X-Accel-Buffering: no`；前置静态 Ingress 同步配 `proxy-buffering: "off"` | 完全一致 |
 | **HTTP/1.1 & WebSocket** | `proxy-http-version: "1.1"`（[`workspace_controller.go:1832`](../internal/controller/workspace_controller.go#L1832)） | 上游 `http.Transport` 显式关闭 HTTP/2（`ForceAttemptHTTP2: false`、`TLSNextProto: map[string]func(...){}`），强制 HTTP/1.1，Go 原生透传 `101 Switching Protocols` 双向全双工流 | 完全一致 |
 | **并发连接数限制** | `limit-connections: "200"`（[`workspace_controller.go:1833`](../internal/controller/workspace_controller.go#L1833)） | 按 **`wsName` 维度**限制活跃并发连接数（默认 `200`，超限返回 `503`），修复原配置在反向代理后按源 IP 限流容易误杀全员的问题 | **优于现状** |
-| **失败重试** | `proxy-next-upstream: "error timeout invalid_header http_502 http_503"`、`proxy-next-upstream-tries: "3"`（[`workspace_controller.go:1834-1835`](../internal/controller/workspace_controller.go#L1834-L1835)） | 仅在**未向客户端写入任何响应字节**且请求为**幂等方法（GET/HEAD/OPTIONS）**、非 WebSocket 升级时，遇上游建连失败 / 超时 / EOF / `502` / `503` 最多重试 3 次（间隔 100ms 并重查最新路由表） | 完全一致且更安全 |
+| **失败重试** | `proxy-next-upstream: "error timeout invalid_header http_502 http_503"`、`proxy-next-upstream-tries: "3"`（[`workspace_controller.go:1834-1835`](../internal/controller/workspace_controller.go#L1834-L1835)） | 仅在**未向客户端写入任何响应字节**且请求为**幂等方法（GET/HEAD/OPTIONS/TRACE）**、无请求体、非 WebSocket 升级时，遇上游**建连失败 / 超时 / EOF** 最多重试 3 次（指数退避，每次重查最新路由表，后端已变更则不再重试）。上游应用自身返回的 `502/503` 属于应用响应，**原样透传不重试**（单 Pod 场景下对同一后端重试无意义，且避免把有意的 503 放大 3 倍） | 连接级故障行为一致；应用层响应更忠实 |
 | **探活状态码契约** | `doSingleProbe`（[`cmd/api-server/main.go:1238-1248`](../cmd/api-server/main.go#L1238-L1248)）：`200~399`、`401`、`403` 判定为“已连通目标应用”；`502`/`503`/`504`/`404` 判定为“路由未就绪继续轮询” | Workspace 不存在 / 休眠 / 启动中无 Ready 后端时，**统一返回 `503 Service Unavailable` + `Retry-After: 3`，绝不返回 `401/403`**；仅在命中 Ready 后端后且发生身份越权时才返回 `403` | **严格对齐，防止探活误判** |
 | **Workspace Status 字段** | `ws.Status.Endpoint` = `<wsName>.<WORKSPACE_DOMAIN>`，用于 Portal 展示及 `canShortCircuitIdleWorkspace`（[`workspace_controller.go:531`](../internal/controller/workspace_controller.go#L531)） | 开启 `--disable-per-workspace-ingress` 后仍计算并写回完全相同的 `ws.Status.Endpoint` | 完全一致 |
 | **NetworkPolicy 入站** | 共享策略 `workspace-shared-network-policy` 与 `workspace-egress-v1` 均允许全量入站（`Ingress: [{}]` / 仅 `Egress`） | `workspace-gateway` Pod 直连 Workspace `PodIP:port` 不受拦截；若未来收紧入站策略，为带 `app=workspace-gateway` 标签的 Pod 放行即可 | 完全一致 |
@@ -291,7 +291,7 @@ spec:
 | RBAC | 仅只读：`workspaces`（`get;list;watch`）+ `endpointslices` / `pods`（`get;list;watch`） | 最小权限原则，零写权限 |
 | **网关 Pod 标签（硬约束）** | **禁止**携带 `app.kubernetes.io/managed-by=workspace-operator` 与 `workspace.bocom.io/egress-version` | 这两个标签会被 Workspace 的出站 NetworkPolicy 选中，出站到 `10.0.0.0/8` 被拒绝，网关将连不上任何 PodIP（UAT 已实测：带该标签的源 Pod 访问跨节点 PodIP 超时，不带的返回 404 即可达）；单测需断言部署清单不含这两个标签 |
 | 探针 | `readinessProbe: /readyz`（等待所有 Informer `HasSynced()` 才返回 200）；`livenessProbe: /healthz` | 严防空路由副本提前接入流量 |
-| 优雅停机 | `preStop: sleep 5` + `terminationGracePeriodSeconds: 65` + Go `http.Server.Shutdown(ctx)` | 先让 kube-proxy / ingress-nginx 摘除 Endpoint，再排空进行中请求，滚动升级新请求 0 报错。**已知行为**：已建立的 WebSocket/SSE 在优雅期到期时会被断开，依赖前端重连（见 R6），升级分批进行 |
+| 优雅停机 | `terminationGracePeriodSeconds: 65` + 进程内 `--drain-delay=5s`（SIGTERM 后先置 `/readyz`=503 并继续服务 5s，再关监听）+ `--shutdown-grace=50s`（`http.Server.Shutdown` + 显式等待 Hijack 的 WebSocket 连接，共用同一截止时间） | 先让 kube-proxy / ingress-nginx 摘除 Endpoint，再排空进行中请求，滚动升级新请求 0 报错。**不使用 preStop `sleep`**：镜像是 distroless，没有 shell 和 `sleep`，preStop 必然失败（单测已锁定禁止）。**已知行为**：已建立的 WebSocket/SSE 在优雅期到期时会被断开，依赖前端重连（见 R6），升级分批进行 |
 | 文件描述符 | 确认节点/容器 `nofile >= 65536` | 支撑单副本 5,000+ 双向连接（下游+上游约 1 万 FD） |
 | 监控指标（`:9090/metrics`） | `workspace_gateway_requests_total{code,reason}`、`workspace_gateway_active_connections`、`workspace_gateway_route_entries{ready}`、`workspace_gateway_route_lookup_seconds`、`workspace_gateway_upstream_dial_errors_total`、`workspace_gateway_conn_limit_rejected_total`、`workspace_gateway_owner_mismatch_total`、`workspace_gateway_cache_synced` | 直接接入现有 Prometheus + Grafana |
 
@@ -313,17 +313,18 @@ spec:
    - 若当前 Workspace 命中上述条件，直接返回 `getWorkspaceHost(ws.Name), nil`；
    - **不再执行 `uncachedReader().Get` / `Create` / `Update` Ingress**；
    - `ws.Status.Endpoint` 照常写入 `<wsName>.<WORKSPACE_DOMAIN>`，[`canShortCircuitIdleWorkspace`](../internal/controller/workspace_controller.go#L518-L553) 与 `api-server` 逻辑零破坏。
+   - **`workspacePredicate` 增加对该注解的比对**：注解增删必须触发 reconcile（否则去掉注解后 Operator 不会重建 Ingress，单用户回滚不成立）；只比较 `ai.example.com/unified-gateway` 这一个键，避免 `kubectl apply` 改写 `last-applied-configuration` 时全量 reconcile。
 3. **存量 `<ws>-ingress` 限速清理工具**（已实现：[`cmd/workspace-gateway-cleanup`](../cmd/workspace-gateway-cleanup/main.go)）：
    - 一次性 CLI / Job，按 **20~50 QPS 令牌桶**匀速删除带 `app=workspace` 标签的 `<ws>-ingress`；
    - **安全护栏**：
      - 显式排除静态泛域名 Ingress `workspace-unified-wildcard-ingress`（按名称 + 无 `workspace` 标签双重过滤）；
      - 优先清理 `Sleeping/Stopped` 态 Workspace 的 Ingress，再分批清理 `Running` 态；
-     - 支持 `--dry-run`、`--namespace`、`--phases`、`--qps`、`--batch-limit`、`--batch-interval`。
+     - 支持 `--dry-run`（只打印计划，**不等待波次间隔**）、`--namespace`、`--phases`、`--qps`、`--batch-limit`、`--batch-interval`。
    - **分波执行，控制 reload 冲击**：每删一批 Ingress，ingress-nginx 就 reload 一次，在线 Workspace 的长连接会被甩到老 worker。必须先在 ConfigMap 设置 `worker-shutdown-timeout: "120s"`（否则老 worker 要挂到 24h），然后：
      - 每波约 `2,000` 个，波间间隔 `5` 分钟，观测 `shutting down` worker 数归零、内存回落后再进行下一波；
      - 先休眠态、后在线态；在线态清理安排在低峰；
      - **禁止**用单条 `kubectl delete ingress -l app=workspace` 一次性全删。
-   - **`--rebuild` 模式（回滚用）**：按同样的限速为指定范围的 Workspace 重建 `<ws>-ingress`（规格与 `reconcileIngress` 完全一致）。原因见 §5.2：任务包 A 的休眠短路使 Operator 不会为休眠态 Workspace 重建 Ingress，全局回滚不能只靠翻开关。
+   - **`--rebuild` 模式（回滚用）**：按同样的限速为指定范围的 Workspace 重建 `<ws>-ingress`（规格与 `reconcileIngress` 共用同一个 `BuildWorkspaceIngress`；对已存在的 Ingress 只合并期望注解，不覆盖 cert-manager 等无关注解）。**必须显式传 `--workspace-domain`（或设置 `WORKSPACE_DOMAIN`）**，否则拒绝执行，防止在未配置环境的机器上重建出 `*.localhost` 的 Ingress。原因见 §5.2：任务包 A 的休眠短路使 Operator 不会为休眠态 Workspace 重建 Ingress，全局回滚不能只靠翻开关。
 
 ### 3.2 Phase 2：直接去 Service 化（跳过 Headless 中间迁移）
 
@@ -367,7 +368,7 @@ spec:
 | R3 | Phase 2 切 `pod` 模式后，Pod 快速重建 IP 被另一 Workspace 复用导致串号 | 高 | ① `DeletionTimestamp != nil` 立刻摘除；② 路由表绑定 `PodUID`，同 IP 新 UID 自动失效旧条目；③ Cookie/Header 身份与 `Owner`/`OA` 强制校验（不匹配返 `403`） |
 | R4 | 存量 5 万 `<ws>-ingress` 删除过快打爆 `ingress-nginx` / APIServer；每批删除触发 reload，老 worker 堆积 | 高 | 先设 `worker-shutdown-timeout`；清理工具令牌桶限速 `20~50 QPS`、分波（约 2,000/波、间隔 5 分钟）、先清休眠态、低峰执行，观测 `shutting down` worker 数与内存后再推进 |
 | R5 | 单副本承载数千长连接触及容器内存或 `nofile` 上限 | 中 | 4~6 副本分散调度 + `GOMEMLIMIT=1600MiB` + 启动校验 `nofile >= 65536` + 压测验证 5,000 在线 RSS |
-| R6 | `workspace-gateway` 滚动升级导致存量 24h 长连接断开 | 低 | 配置 `preStop: sleep 5` + `terminationGracePeriodSeconds: 65` 保证新请求 0 报错；24h 长连接在窗口结束断开后由前端 WebSocket/SSE 自动无感重连（尽量安排低峰期发版） |
+| R6 | `workspace-gateway` 滚动升级导致存量 24h 长连接断开 | 低 | 进程内 `--drain-delay=5s`（SIGTERM 后先摘就绪再继续服务 5s；distroless 镜像没有 `sleep`，不能用 preStop）+ `terminationGracePeriodSeconds: 65` 保证新请求 0 报错；24h 长连接在窗口结束断开后由前端 WebSocket/SSE 自动无感重连（尽量安排低峰期发版） |
 | R7 | 存量外部系统直连 `<ws>-svc` 导致 Phase 2 断连 | 中 | Phase 1 保留全部 Service 不受影响；Phase 2 前由运维核查 CoreDNS/调用方，确有依赖则退回活跃态 Headless Service |
 | R8 | 生产 `ingress-nginx` 已存在其他 `*.bocomcode` 泛域名 Ingress 引发 Host 冲突 | 中 | 上线前执行 `kubectl get ingress -A -o wide \| grep bocomcode` 预检确认 |
 | R9 | 泛域名 Ingress 创建被 admission webhook 拒绝（`failurePolicy: Fail` + `nginx -t` 超时） | 高 | Phase 0 验收（手动创建测试 Ingress 成功）通过后再创建；必要时临时将 webhook `failurePolicy` 调为 `Ignore` 作为降级过渡 |
@@ -382,7 +383,7 @@ spec:
 3. **新用户全量切入**：Operator 开启 `--disable-per-workspace-ingress=true`（从这一刻起，**所有新用户彻底绕开 `ingress-nginx` webhook 与 reload**）。
 4. **存量分波迁移**：先为 ingress-nginx 配置 `worker-shutdown-timeout`，再用限速清理工具按 `30 QPS` 分波清理（每波约 `2,000` 个、间隔 `5` 分钟）：先清休眠态 `<ws>-ingress`，每波后观测老 worker 归零、内存回落，再在低峰清理活跃态。
 5. **秒级回滚预案**：
-   - 若单用户灰度异常：去掉 annotation，Operator 1 秒内自动重建 `<ws>-ingress`，Nginx 立刻切回精确匹配；
+   - 若单用户灰度异常：去掉 annotation，`workspacePredicate` 只对该注解的变化放行 reconcile，Operator 在下一次入队时自动重建 `<ws>-ingress`（无需改 Spec、无需重启），Nginx 立刻切回精确匹配；
    - 若全量阶段异常：将 Operator `--disable-per-workspace-ingress` 改回 `false`，**同时**用清理工具 `--rebuild` 限速重建**在线** Workspace 的 `<ws>-ingress`。注意：任务包 A 的休眠短路（`canShortCircuitIdleWorkspace`）使 Operator 不再处理休眠态 Workspace，仅翻开关不会为它们重建 Ingress；休眠态留到下次唤醒时由 Operator 创建（首次唤醒会多一次 Ingress 创建、webhook 校验和 reload，比现在慢），或在低峰对休眠态也执行 `--rebuild`。
 
 ---
@@ -464,6 +465,7 @@ kubectl -n agent-deploy-system get networkpolicy
 | 2026-11-30 | 工期调整为 Phase 1 `9~13` 人天；内存估算标注为待压测确认 | 原估计偏乐观 |
 | 2026-11-30 | 新增 §6.3 核实命令与记录；PDB、HPA 指标说明 | 实施前核实已在 UAT 完成 |
 | 2026-11-30 | Phase 1 代码落地：`cmd/workspace-gateway`、Operator 开关、`cmd/workspace-gateway-cleanup`、`worker-shutdown-timeout`；模块结构同步实现 | 文档与代码保持一致，清理/回滚工具共用 `BuildWorkspaceIngress` |
+| 2026-11-30 | 代码复审修订：① 就绪前先发布首张路由表；② 排空改为进程内 `--drain-delay`，删除 distroless 上必然失败的 `preStop sleep`；③ `workspacePredicate` 放行统一网关注解变化；④ 清理工具 dry-run 不等待、`--rebuild` 合并注解且强制 `--workspace-domain`；⑤ 停机共用一个截止时间；⑥ 修正失败重试的描述 | ① `/readyz` 就绪但路由表为空时会短时返回 404；② 镜像无 `sleep`；③ 单用户回滚无法自动重建；④ dry-run 50k 对象会空等 2 小时、重建会抹掉无关注解、CLI 环境无域名会重建出 `*.localhost`；⑤ 5s+50s+50s 超过 65s 的 Pod 宽限期 |
 
 ---
 

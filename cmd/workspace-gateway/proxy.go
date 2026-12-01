@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -43,14 +45,20 @@ type Proxy struct {
 	rp      *httputil.ReverseProxy
 }
 
+// statusClientClosedRequest mirrors nginx's 499: the client disconnected
+// before any response byte was written.
+const statusClientClosedRequest = 499
+
 // NewProxy builds the reverse proxy. The upstream transport only ever speaks
 // HTTP/1.1 to Pod IPs (one "host" per Workspace), never uses a proxy, and has
 // no response-header timeout so long-polling and streaming responses survive.
-func NewProxy(store *routeStore, cfg ProxyConfig, m *Metrics, log *slog.Logger) *Proxy {
+func NewProxy(store *routeStore, cfg ProxyConfig, m *Metrics, logger *slog.Logger) *Proxy {
 	transport := &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: cfg.DialTimeout, KeepAlive: 30 * time.Second}).DialContext,
-		MaxIdleConns:          0,
-		MaxIdleConnsPerHost:   100,
+		DialContext: (&net.Dialer{Timeout: cfg.DialTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		// Each Workspace is its own "host"; bound the pool so 5,000 idle
+		// Workspaces cannot pin an unbounded number of sockets.
+		MaxIdleConns:          10000,
+		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,
 		ExpectContinueTimeout: time.Second,
 		ForceAttemptHTTP2:     false,
@@ -59,7 +67,7 @@ func NewProxy(store *routeStore, cfg ProxyConfig, m *Metrics, log *slog.Logger) 
 		cfg:     cfg,
 		store:   store,
 		metrics: m,
-		log:     log,
+		log:     logger,
 		limiter: &connLimiter{max: cfg.MaxConnsPerWorkspace, counts: map[string]int{}, metrics: m},
 	}
 	p.rp = &httputil.ReverseProxy{
@@ -67,6 +75,10 @@ func NewProxy(store *routeStore, cfg ProxyConfig, m *Metrics, log *slog.Logger) 
 		Transport:     transport,
 		FlushInterval: -1, // flush immediately: SSE and streaming output must not be buffered
 		ErrorHandler:  p.errorHandler,
+		// ReverseProxy logs every transport error (including the ones we
+		// retry) through the default Go logger; errorHandler already reports
+		// them as structured logs, so silence the duplicate.
+		ErrorLog: log.New(io.Discard, "", 0),
 	}
 	return p
 }
@@ -128,15 +140,21 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx = context.WithValue(ctx, routeKey{}, entry)
 	p.rp.ServeHTTP(rw, r.WithContext(ctx))
 	if rw.hijacked {
-		// WebSocket: the connection now belongs to the client/upstream pair.
+		// WebSocket: ServeHTTP only returns once the tunnel is closed, so the
+		// limiter permit was held for the whole connection lifetime.
 		p.metrics.ObserveRequest(http.StatusSwitchingProtocols, reasonOK)
 		return
+	}
+	status := rw.status
+	if status == 0 {
+		// errorHandler bailed out because the client went away.
+		status = statusClientClosedRequest
 	}
 	reason = rw.reason
 	if reason == "" {
 		reason = reasonOK
 	}
-	p.metrics.ObserveRequest(rw.status, reason)
+	p.metrics.ObserveRequest(status, reason)
 }
 
 func (p *Proxy) recordReject(w http.ResponseWriter, reason string) {
@@ -181,7 +199,18 @@ func (p *Proxy) rewrite(pr *httputil.ProxyRequest) {
 	}
 	pr.SetURL(&url.URL{Scheme: "http", Host: net.JoinHostPort(entry.TargetIP, strconv.Itoa(int(entry.TargetPort)))})
 	pr.Out.Host = pr.In.Host
+	// ReverseProxy strips the client's X-Forwarded-* headers before calling
+	// Rewrite, and SetXForwarded only appends to what is already in Out.
+	// Copy the chain back (as the Go docs prescribe) so the Workspace sees the
+	// real client IP reported by the outer Nginx, not just the gateway's peer.
+	pr.Out.Header["X-Forwarded-For"] = pr.In.Header["X-Forwarded-For"]
 	pr.SetXForwarded()
+	// SetXForwarded derives the scheme from our own listener (always http
+	// behind the ingress). If the outer Nginx already told us the client's
+	// scheme, keep it so applications generate correct absolute URLs.
+	if proto := pr.In.Header.Get("X-Forwarded-Proto"); proto != "" {
+		pr.Out.Header.Set("X-Forwarded-Proto", proto)
+	}
 	pr.Out.Header.Del("X-Gateway-Reason")
 }
 
@@ -192,6 +221,9 @@ func (p *Proxy) rewrite(pr *httputil.ProxyRequest) {
 func (p *Proxy) errorHandler(w http.ResponseWriter, r *http.Request, err error) {
 	if r.Context().Err() != nil {
 		// Client went away; nothing to retry and nobody to answer.
+		if rw, ok := w.(*statusWriter); ok {
+			rw.reason = reasonClientClosed
+		}
 		return
 	}
 	var maxBytesErr *http.MaxBytesError
@@ -262,7 +294,7 @@ func (p *Proxy) ownerAllowed(entry *RouteEntry, r *http.Request) bool {
 }
 
 func identityValues(r *http.Request) []string {
-	var ids []string
+	ids := make([]string, 0, 4)
 	for _, name := range []string{"oa", "WorkspaceUser"} {
 		if c, err := r.Cookie(name); err == nil && c.Value != "" {
 			ids = append(ids, c.Value)

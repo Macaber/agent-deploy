@@ -5,6 +5,7 @@ import (
 	. "github.com/onsi/gomega"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	aiv1alpha1 "github.com/example/workspace-operator/api/v1alpha1"
 )
@@ -40,6 +41,29 @@ var _ = Describe("Unified gateway ingress switch", func() {
 	It("does nothing while the switch is off and there is no annotation", func() {
 		r := &WorkspaceReconciler{}
 		Expect(r.useUnifiedGateway(ws("bocomwork", nil))).To(BeFalse())
+	})
+
+	It("reconciles when only the unified-gateway annotation changes", func() {
+		pred := workspacePredicate()
+		before := &aiv1alpha1.Workspace{ObjectMeta: metav1.ObjectMeta{
+			Name: "ws-demo", Namespace: "bocomwork", Generation: 7,
+			Annotations: map[string]string{"kubectl.kubernetes.io/last-applied-configuration": "old"},
+		}}
+		grey := before.DeepCopy()
+		grey.Annotations[UnifiedGatewayAnnotation] = "true"
+		grey.Annotations["kubectl.kubernetes.io/last-applied-configuration"] = "new"
+		Expect(pred.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: grey})).To(BeTrue(),
+			"adding the annotation must reconcile so the operator stops touching the Ingress")
+
+		rolledBack := grey.DeepCopy()
+		delete(rolledBack.Annotations, UnifiedGatewayAnnotation)
+		Expect(pred.Update(event.UpdateEvent{ObjectOld: grey, ObjectNew: rolledBack})).To(BeTrue(),
+			"removing the annotation must reconcile so <ws>-ingress is rebuilt promptly")
+
+		unrelated := grey.DeepCopy()
+		unrelated.Annotations["kubectl.kubernetes.io/last-applied-configuration"] = "newer"
+		Expect(pred.Update(event.UpdateEvent{ObjectOld: grey, ObjectNew: unrelated})).To(BeFalse(),
+			"other annotation churn must not reconcile every Workspace")
 	})
 })
 
