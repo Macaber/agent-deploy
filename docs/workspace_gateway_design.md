@@ -380,6 +380,27 @@ spec:
    - 镜像：联网环境 `make docker-build-workspace-gateway GATEWAY_IMG=...`；离线交付沿用现网方式 `make workspace-gateway-image VERSION=<v>` 生成 `deploy/workspace-gateway.tar`，节点 `docker load` 后把清单里的 `image:` 改成同版本号；
    - 监控：把 [deploy/prometheus/prometheus-scrape.yaml](../deploy/prometheus/prometheus-scrape.yaml) 的 `workspace-gateway` job（或 [servicemonitor-workspace-gateway.yaml](../deploy/prometheus/servicemonitor-workspace-gateway.yaml)）接入 Prometheus，否则网关指标不会被采集（Service 已暴露 `metrics` 端口）；
    - **外层 Nginx 按 Cookie `X-Canary` 把流量分到老集群 / 灰度集群**（见 §1.1 第 5 步），网关、泛域名 Ingress 与 Operator 开关都是**按集群**生效的：先在灰度集群完整走完 §5.2，再在老集群重复；两套集群之间没有共享状态。
+   - **Operator 新镜像（开关默认关，行为不变）用同一份 [`deploy/install.yaml`](../deploy/install.yaml) 直接 apply 到两个集群，不再按集群预填**：`EGRESS_PROTECTED_CIDRS` 已改为 `valueFrom` 读 `agent-deploy-system/workspace-egress-boundary`（与 egress-guard 同源），老集群自动拿到老集群网段、新集群拿到新集群网段。
+     - apply 前门禁（两集群各做一次，值必须非空且一致，**以线上现值为准**）：
+       ```bash
+       kubectl -n agent-deploy-system get cm workspace-egress-boundary -o jsonpath='{.data.EGRESS_PROTECTED_CIDRS}'; echo
+       kubectl -n agent-deploy-system get deploy agent-deploy-controller-manager -o yaml | grep -A1 'name: EGRESS_PROTECTED_CIDRS'
+       ```
+     - **万一 ConfigMap 不存在**（egress-guard 同样依赖它，缺失本身就是故障）：用该集群 `deploy/production-egress/egress-install.<集群>.yaml` 里的值补建，**不要**改回 sed install.yaml。`create` 在已存在时会报错，天然防止覆盖线上值：
+       ```bash
+       # 老集群（wdceuvd11）
+       kubectl -n agent-deploy-system create configmap workspace-egress-boundary \
+         --from-literal=EGRESS_DNS_SERVERS=10.243.0.10 \
+         --from-literal=EGRESS_PROTECTED_CIDRS=10.244.0.0/16,10.243.0.0/16,182.232.103.17/32,182.232.103.30/32,182.232.103.32/32,182.232.103.36/32,182.232.103.38/32,182.232.103.40/32,182.251.239.233/32
+       # 新集群（tjyqcellm05）
+       kubectl -n agent-deploy-system create configmap workspace-egress-boundary \
+         --from-literal=EGRESS_DNS_SERVERS=10.243.0.10 \
+         --from-literal=EGRESS_PROTECTED_CIDRS=10.244.0.0/16,10.243.0.0/16,182.232.101.15/32,182.232.101.27/32,182.232.101.31/32,182.232.101.35/32,182.232.101.43/32,182.232.101.51/32,182.232.100.231/32,182.232.100.241/32
+       ```
+       若线上 Operator 的 env 里已有值（说明只是 ConfigMap 缺失），优先用**线上那个值**建 ConfigMap，而不是上面的历史清单。
+     - 临时兜底（不推荐，仅应急）：apply 后 `kubectl -n agent-deploy-system set env deployment/agent-deploy-controller-manager EGRESS_PROTECTED_CIDRS=<线上值>`；注意下一次 `kubectl apply -f install.yaml` 会把它冲回 `valueFrom`。
+     - apply 后验证：`kubectl -n agent-deploy-system get deploy agent-deploy-controller-manager -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="EGRESS_PROTECTED_CIDRS")]}'` 应显示 `valueFrom`，且 Operator 日志无 `protected network inventory is required`。
+     - 投产 `kubectl diff` 预期：镜像 tag 一行 + `EGRESS_PROTECTED_CIDRS` 块 `- value:` → `+ valueFrom:` 五行，其余零差异（生产 install-old.yaml 与仓库模板已核验仅差这两处）。回滚直接 apply 回原 install-old/new.yaml。
 2. **单用户 / 白名单验证（`bocomwork` 内）**：
    - 挑 2~3 个测试账号 Workspace，加 annotation `ai.example.com/unified-gateway: "true"`，手动删掉它们的 `<ws>-ingress`；
    - 验证：新建/唤醒、WebIDE 页面加载、Terminal WebSocket 双向交互、SSE 流式输出、大文件上传（>10MB）、`api-server` 探活、休眠后访问返回 `503`、再次唤醒秒级恢复。

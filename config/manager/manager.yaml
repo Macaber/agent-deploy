@@ -140,12 +140,20 @@ spec:
         # shared by operator, api-server and the proxy sync container.
         - name: EGRESS_CONFIG_NAMESPACE
           value: "agent-deploy-system"
-        # Infrastructure inventory (Pod/Service/node CIDRs, comma-separated),
-        # identical per cluster to workspace-egress-boundary's value. PLACEHOLDER:
-        # after `make build-installer`, sed-replace per cluster with the exact
-        # value from egress-install.<cluster>.yaml before applying.
+        # Infrastructure inventory (Pod/Service/node CIDRs, comma-separated).
+        # Read from the SAME ConfigMap the egress guard consumes (envFrom), so
+        # one install.yaml serves every cluster and the value has a single
+        # owner per cluster: deploy/production-egress/egress-install.<cluster>.yaml.
+        # No per-cluster sed of this file is needed anymore. optional: true keeps
+        # dev/e2e clusters without egress bootable; a missing value still fails
+        # closed in allowlist mode ("protected network inventory is required").
+        # Changing the ConfigMap requires an operator rollout to be picked up.
         - name: EGRESS_PROTECTED_CIDRS
-          value: "__CLUSTER_PROTECTED_CIDRS__"
+          valueFrom:
+            configMapKeyRef:
+              key: EGRESS_PROTECTED_CIDRS
+              name: workspace-egress-boundary
+              optional: true
         resources:
           limits:
             cpu: "2"
