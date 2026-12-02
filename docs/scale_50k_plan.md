@@ -20,7 +20,7 @@
 | **Ingress-Nginx 配置膨胀与 OOM** | [workspace_controller.go](../internal/controller/workspace_controller.go#L1536-L1647) 独立创建 `<wsName>-ingress` 且 `proxy-read-timeout: 86400`；[ingress-deploy.yaml](../deploy/ingress-deploy.yaml#L416-L515) 仅 2 副本 × 2Gi | 50,000 个独立 Ingress 生成上百 MB `nginx.conf`；频繁新建/变更触发连续 `nginx -s reload`，2,000~5,000 条长连接（WebIDE/WebSocket/SSE）无法及时排空，老 Worker 堆积必 OOM 并引发全员断连 |
 | **Controller 冷启动直连 APIServer 点读风暴** | ✅ **任务包 A（`fc599c23`）已解决**：恢复 SC 缓存、裁剪 Pod 缓存、休眠短路、`spec-hash` 免直连读、消除重复 PVC Get、探针与抖动调优 | 原 250,000+ 次直连点读风暴与 14 分钟冷启动排队瓶颈已消除 |
 | **API-Server 内存、带宽与同步阻塞** | ✅ **任务包 D（`edaab1a3`）已解决**：探活连接复用与超时直连修复、异步 202 + SSE、`workspaceCache` 裁剪/懒序列化/服务端分页与 gzip、Portal 服务端分页 + `<RunningDuration>`、`batch-restart` 解除 5,000 截断与 gzip/分片持久化 + 并发限速 | 5 万级分页实测 P99 `2.28ms`、探活连接复用率 `97.4%`、5 万目标 `batch-restart` ConfigMap 约 `240 KiB` |
-| **OSS + ossfs 1.0 存储与 Pod 翻倍** | [workspace_controller.go](../internal/controller/workspace_controller.go#L585-L689) 单 OSS Bucket + 每卷 1 个伴生 FUSE Pod（ReadinessProbe 已在任务包 A 放宽至 10s） | 2,000~5,000 在线 = **4,000~10,000 运行中 Pod**；单 OSS Bucket 极易触发 `503 SlowDown`；50,000 静默 PV + 50,000 PVC = 100,000 存储对象永久滞留 etcd |
+| **OSS + ossfs 1.0 存储与 Pod 翻倍** | [workspace_controller.go](../internal/controller/workspace_controller.go#L585-L689) 单 OSS Bucket + 每卷 1 个伴生 FUSE Pod（ReadinessProbe `TimeoutSeconds` 已在任务包 A 放宽至 5s，`PeriodSeconds` 保持 2s） | 2,000~5,000 在线 = **4,000~10,000 运行中 Pod**；单 OSS Bucket 极易触发 `503 SlowDown`；50,000 静默 PV + 50,000 PVC = 100,000 存储对象永久滞留 etcd |
 | **Unified Egress（`EGRESS_ENABLED=true` 已为现网默认路径）** | 🟡 已合入 `broadcastPacer`（[egress_broadcast.go](../internal/controller/egress_broadcast.go)）、`migrationCleanupDone` + Pod 标签筛选（[egress.go](../internal/controller/egress.go#L194-L256)）以及 `RememberConfiguration` 先读缓存（`fc599c23`）；**仍待任务包 E 完成**：未收敛期 30 并发深拷贝 `DeploymentList`、同模式/休眠态无效广播、`requireLoadedProxy` 无缓存直连、[egress_status.go](../cmd/api-server/egress_status.go#L80-L138) 每 5s 直连全量拉 3 张表、生产版 Envoy 仅单节点 2 副本 × `512Mi` | 冷启动或模式切换时仍有并发大列表拷贝与 5 万级广播队列积压；打开出站页每 5s 打爆 APIServer；生产版 2 副本 `512Mi` Envoy 单点且容量不足 |
 
 ### 2. 改造前后 K8s 资源对象规模对比（50,000 存量 + 5,000 在线）
@@ -65,7 +65,7 @@
   - [x] 7. **降低 `syncActiveInstances` 全量深拷贝频率**：默认同步周期从 `1m` 放宽至 `15m`，避免每分钟 DeepCopy 50,000 个完整 CR。
   - [x] 8. **缩减 RS 历史与探针/休眠防抖**：
      - `workspaceRevisionHistoryLimit` 从 `2` 降为 `0`（Recreate 策略无需保留多代旧 RS，5 万存量立省 5~10 万对象）；
-     - `getReadinessProbe` 从 `PeriodSeconds: 2` 放宽至 `PeriodSeconds: 10, TimeoutSeconds: 5, FailureThreshold: 3`（启动速度已由 `StartupProbe` 的 `2s` 保障）；
+     - `getReadinessProbe` 放宽 `TimeoutSeconds: 5, FailureThreshold: 3` 以容忍 FUSE 抖动，同时保持 `PeriodSeconds: 2`（避免 kubelet 在 `StartupProbe` 通过后白等一个长周期才标 Ready，拖慢创建/唤醒速度）；
      - `IdleTimeout` 的 `nextRequeue` 增加 `0~30s` 基于 `ws.Name` 哈希的确定性抖动（`idleTimeoutJitter`），防止早高峰群体启动后同时到期引发集中缩容惊群。
 - **注意事项**：
   - 修改 `stripDeploymentForCache` 后务必验证 `d.Annotations` 只保留白名单 key（如 `ai.example.com/spec-hash`），防止引入大体积 `kubectl.kubernetes.io/last-applied-configuration` 导致内存反弹。

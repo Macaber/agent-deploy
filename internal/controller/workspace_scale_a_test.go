@@ -827,7 +827,7 @@ func TestProbeAndRevisionHistoryTuning(t *testing.T) {
 			},
 		}
 		p := getReadinessProbe(ws)
-		if p.PeriodSeconds != 10 || p.TimeoutSeconds != 5 || p.FailureThreshold != 3 {
+		if p.PeriodSeconds != 2 || p.TimeoutSeconds != 5 || p.FailureThreshold != 3 {
 			t.Fatalf("unexpected readiness probe for healthPath=%q: %+v", healthPath, p)
 		}
 		sp := getStartupProbe(ws)
