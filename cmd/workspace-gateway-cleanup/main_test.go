@@ -2,11 +2,18 @@ package main
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"golang.org/x/time/rate"
+	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	aiv1alpha1 "github.com/example/workspace-operator/api/v1alpha1"
 	"github.com/example/workspace-operator/internal/controller"
@@ -182,5 +189,82 @@ func TestBatchHelpers(t *testing.T) {
 	}
 	if got := namespaceListOptions(nil); len(got) != 0 {
 		t.Fatalf("no namespace filter must list cluster-wide, got %d options", len(got))
+	}
+}
+
+func TestConfigureClientRateLimits(t *testing.T) {
+	cfg := &rest.Config{}
+	configureClientRateLimits(cfg, 30)
+	if cfg.QPS < 120 || cfg.Burst < 240 {
+		t.Fatalf("qps=30: got QPS=%v Burst=%d, want >=120 / >=240", cfg.QPS, cfg.Burst)
+	}
+	cfgLow := &rest.Config{}
+	configureClientRateLimits(cfgLow, 5)
+	if cfgLow.QPS < 100 || cfgLow.Burst < 200 {
+		t.Fatalf("qps=5: got QPS=%v Burst=%d, want floor >=100 / >=200", cfgLow.QPS, cfgLow.Burst)
+	}
+}
+
+func TestRebuildIngressesPreListsWithoutPerItemGets(t *testing.T) {
+	scheme, err := newScheme()
+	if err != nil {
+		t.Fatalf("newScheme: %v", err)
+	}
+	wsCreate := &aiv1alpha1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "ws-create", Namespace: "bocomwork"},
+		Spec:       aiv1alpha1.WorkspaceSpec{Owner: "u1"},
+		Status:     aiv1alpha1.WorkspaceStatus{Phase: aiv1alpha1.WorkspaceRunning},
+	}
+	wsUpdate := &aiv1alpha1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "ws-update", Namespace: "bocomwork"},
+		Spec:       aiv1alpha1.WorkspaceSpec{Owner: "u2"},
+		Status:     aiv1alpha1.WorkspaceStatus{Phase: aiv1alpha1.WorkspaceRunning},
+	}
+	wsNoSvc := &aiv1alpha1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "ws-nosvc", Namespace: "bocomwork"},
+		Spec:       aiv1alpha1.WorkspaceSpec{Owner: "u3"},
+		Status:     aiv1alpha1.WorkspaceStatus{Phase: aiv1alpha1.WorkspaceSleeping},
+	}
+	svcCreate := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "ws-create-svc", Namespace: "bocomwork"}}
+	svcUpdate := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "ws-update-svc", Namespace: "bocomwork"}}
+	staleIng := &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "ws-update-ingress",
+			Namespace:   "bocomwork",
+			Labels:      map[string]string{"app": "workspace"},
+			Annotations: map[string]string{"custom": "keep"},
+		},
+	}
+
+	var getCalls atomic.Int32
+	cli := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(wsCreate, wsUpdate, wsNoSvc, svcCreate, svcUpdate, staleIng).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				getCalls.Add(1)
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+
+	opts := &options{doRebuild: true, workspaceDomain: "bocomcode", qps: 100}
+	summary, err := rebuildIngresses(
+		context.Background(),
+		cli,
+		scheme,
+		opts,
+		map[string]struct{}{"bocomwork": {}},
+		nil,
+		rate.NewLimiter(rate.Inf, 1),
+	)
+	if err != nil {
+		t.Fatalf("rebuildIngresses: %v", err)
+	}
+	if summary.changed != 2 || summary.skipped != 1 || summary.failed != 0 {
+		t.Fatalf("summary = %+v, want changed=2 skipped=1 failed=0", summary)
+	}
+	if n := getCalls.Load(); n != 0 {
+		t.Fatalf("rebuildIngresses issued %d per-item Get calls, want 0", n)
 	}
 }

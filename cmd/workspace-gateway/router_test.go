@@ -283,3 +283,124 @@ func TestRunCoalescesEventsIntoOneRebuild(t *testing.T) {
 		t.Fatalf("rebuilds = %v, want a small coalesced number", n)
 	}
 }
+
+func TestNoOpUpdatesSkipRebuildAndAvoidEmptySliceMapLeak(t *testing.T) {
+	m := NewMetrics()
+	s := newRouteStore("bocomcode", "bocomwork", time.Hour, m)
+
+	ws := testWorkspace("bocomwork", "ws-u1", "u1")
+	s.UpsertWorkspaceAny(ws)
+	// Drain initial dirty signal.
+	select {
+	case <-s.dirty:
+	default:
+		t.Fatal("expected initial Workspace upsert to mark store dirty")
+	}
+
+	// Changing only status fields (e.g. Phase / LastActiveTime) must not re-dirty.
+	wsCopy := ws.DeepCopy()
+	wsCopy.Status.Phase = aiv1alpha1.WorkspaceSleeping
+	now := metav1.Now()
+	wsCopy.Status.LastActiveTime = &now
+	s.UpsertWorkspaceAny(wsCopy)
+	select {
+	case <-s.dirty:
+		t.Fatal("no-op Workspace status update must not mark store dirty")
+	default:
+	}
+
+	// Empty sleeping EndpointSlice must neither dirty the store nor leak an empty map.
+	s.UpsertSliceAny(testSlice("bocomwork", "ws-u1", "ws-u1-svc-empty"))
+	select {
+	case <-s.dirty:
+		t.Fatal("empty EndpointSlice for workspace without backend must not mark store dirty")
+	default:
+	}
+	s.mu.Lock()
+	sliceKeys := len(s.slices)
+	s.mu.Unlock()
+	if sliceKeys != 0 {
+		t.Fatalf("s.slices leaked %d empty entries, want 0", sliceKeys)
+	}
+
+	// Ready EndpointSlice marks dirty once; resync with identical slice is a no-op.
+	readySlice := testSlice("bocomwork", "ws-u1", "ws-u1-svc-a", endpoint("10.244.1.2", "uid-1", boolPtr(true), boolPtr(false)))
+	s.UpsertSliceAny(readySlice)
+	select {
+	case <-s.dirty:
+	default:
+		t.Fatal("ready EndpointSlice must mark store dirty")
+	}
+	s.UpsertSliceAny(readySlice.DeepCopy())
+	select {
+	case <-s.dirty:
+		t.Fatal("identical EndpointSlice resync must not mark store dirty")
+	default:
+	}
+
+	// Scaling to zero cleans up the per-workspace map in s.slices completely.
+	s.UpsertSliceAny(testSlice("bocomwork", "ws-u1", "ws-u1-svc-a"))
+	select {
+	case <-s.dirty:
+	default:
+		t.Fatal("removing ready endpoint must mark store dirty")
+	}
+	s.mu.Lock()
+	sliceKeys = len(s.slices)
+	s.mu.Unlock()
+	if sliceKeys != 0 {
+		t.Fatalf("s.slices retained %d entries after scale-to-zero, want 0", sliceKeys)
+	}
+}
+
+func TestPodSourceDefersRebuildUntilCoalescedRebuild(t *testing.T) {
+	m := NewMetrics()
+	s := newRouteStore("bocomcode", "bocomwork", time.Hour, m)
+	s.UpsertWorkspaceAny(testWorkspace("bocomwork", "ws-a", "a"))
+
+	ts := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	p1 := testPod("bocomwork", "p-1", "ws-a", "uid-1", "10.244.0.1", ts, true, false)
+	p2 := testPod("bocomwork", "p-2", "ws-a", "uid-2", "10.244.0.2", ts, true, false)
+	s.UpsertPodAny(p1)
+	s.UpsertPodAny(p2)
+
+	// UpsertPodAny must not rebuild s.backends inline (prevents O(N^2) startup/resync).
+	s.mu.Lock()
+	dirty := s.podsDirty
+	backendsBefore := len(s.backends)
+	s.mu.Unlock()
+	if !dirty || backendsBefore != 0 {
+		t.Fatalf("before rebuild: podsDirty=%v len(backends)=%d, want true/0", dirty, backendsBefore)
+	}
+
+	// Resync with identical Pod must not mark dirty again after draining.
+	select {
+	case <-s.dirty:
+	default:
+	}
+	s.UpsertPodAny(p2.DeepCopy())
+	select {
+	case <-s.dirty:
+		t.Fatal("identical Pod resync must not mark store dirty")
+	default:
+	}
+
+	// Coalesced rebuild computes backends once and tie-breaks equal timestamps by UID.
+	s.rebuild()
+	s.mu.Lock()
+	dirtyAfter := s.podsDirty
+	s.mu.Unlock()
+	if dirtyAfter {
+		t.Fatal("podsDirty must be cleared by rebuild")
+	}
+	entry, reason := s.Table().LookupHost("ws-a.bocomcode")
+	if reason != reasonOK || entry == nil || entry.PodUID != "uid-2" || entry.TargetIP != "10.244.0.2" {
+		t.Fatalf("after rebuild: got (%+v, %q), want uid-2/10.244.0.2", entry, reason)
+	}
+	if got := testutil.ToFloat64(m.routeEntries.WithLabelValues("ready")); got != 1 {
+		t.Fatalf("ready gauge = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.routeEntries.WithLabelValues("not_ready")); got != 0 {
+		t.Fatalf("not_ready gauge = %v, want 0", got)
+	}
+}

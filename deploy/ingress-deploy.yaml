@@ -322,7 +322,8 @@ apiVersion: v1
 data:
   allow-snippet-annotations: "false"
   max-worker-open-files: "1048576"
-  worker-processes: "auto"
+  # 固定 worker 数避免在大核数宿主机上按物理核启动 32~64 个 worker 导致内存膨胀
+  worker-processes: "4"
   worker-connections: "65536"
   use-reuseport: "true"
   somaxconn: "65535"
@@ -365,11 +366,13 @@ spec:
   ports:
   - appProtocol: http
     name: http
+    nodePort: 32080
     port: 80
     protocol: TCP
     targetPort: http
   - appProtocol: https
     name: https
+    nodePort: 32443
     port: 443
     protocol: TCP
     targetPort: https
@@ -447,7 +450,8 @@ spec:
                   values:
                   - ingress-nginx
               topologyKey: "kubernetes.io/hostname"
-      hostNetwork: true
+      # 方案 B：改用 Pod 网络 + Service NodePort(:32080/:32443)，外层 Nginx 可写全集群所有节点，
+      # ingress-nginx 副本漂移不丢流量，且宿主机不再占用 80/443/8443 端口。
       containers:
       - args:
         - /nginx-ingress-controller
@@ -526,7 +530,7 @@ spec:
         - mountPath: /usr/local/certificates/
           name: webhook-cert
           readOnly: true
-      dnsPolicy: ClusterFirstWithHostNet
+      dnsPolicy: ClusterFirst
       nodeSelector:
         kubernetes.io/os: linux
       serviceAccountName: ingress-nginx

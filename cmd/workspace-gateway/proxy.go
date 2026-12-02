@@ -68,12 +68,13 @@ func NewProxy(store *routeStore, cfg ProxyConfig, m *Metrics, logger *slog.Logge
 		store:   store,
 		metrics: m,
 		log:     logger,
-		limiter: &connLimiter{max: cfg.MaxConnsPerWorkspace, counts: map[string]int{}, metrics: m},
+		limiter: newConnLimiter(cfg.MaxConnsPerWorkspace, m),
 	}
 	p.rp = &httputil.ReverseProxy{
 		Rewrite:       p.rewrite,
 		Transport:     transport,
 		FlushInterval: -1, // flush immediately: SSE and streaming output must not be buffered
+		BufferPool:    newCopyBufferPool(),
 		ErrorHandler:  p.errorHandler,
 		// ReverseProxy logs every transport error (including the ones we
 		// retry) through the default Go logger; errorHandler already reports
@@ -239,12 +240,23 @@ func (p *Proxy) errorHandler(w http.ResponseWriter, r *http.Request, err error) 
 	}
 	attempt, _ := r.Context().Value(attemptKey{}).(int)
 	entry, _ := r.Context().Value(routeKey{}).(*RouteEntry)
-	if attempt < p.cfg.Attempts && entry != nil && retryable(r) && p.backendStillCurrent(entry) {
-		p.log.Info("upstream dial failed, retrying", "workspace", entry.Key(), "attempt", attempt, "error", err.Error())
-		time.Sleep(time.Duration(attempt) * p.cfg.RetryBackoff)
-		ctx := context.WithValue(r.Context(), attemptKey{}, attempt+1)
-		p.rp.ServeHTTP(w, r.WithContext(ctx))
-		return
+	if attempt < p.cfg.Attempts && entry != nil && retryable(r) {
+		if next, ok := p.retryTarget(entry); ok {
+			sameTarget := next.TargetIP == entry.TargetIP && next.TargetPort == entry.TargetPort
+			p.log.Info("upstream dial failed, retrying", "workspace", entry.Key(), "attempt", attempt, "switched_target", !sameTarget, "error", err.Error())
+			if sameTarget {
+				if !sleepWithContext(r.Context(), time.Duration(attempt)*p.cfg.RetryBackoff) {
+					if rw, ok := w.(*statusWriter); ok {
+						rw.reason = reasonClientClosed
+					}
+					return
+				}
+			}
+			ctx := context.WithValue(r.Context(), attemptKey{}, attempt+1)
+			ctx = context.WithValue(ctx, routeKey{}, next)
+			p.rp.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
 	}
 	p.metrics.upstreamErrors.Inc()
 	if rw, ok := w.(*statusWriter); ok {
@@ -258,6 +270,20 @@ func (p *Proxy) errorHandler(w http.ResponseWriter, r *http.Request, err error) 
 	p.reject(w, reasonUpstreamError)
 }
 
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 func retryable(r *http.Request) bool {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
@@ -267,30 +293,40 @@ func retryable(r *http.Request) bool {
 	return r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0
 }
 
-// backendStillCurrent makes sure a retry does not follow a stale backend after
-// the route table already moved on (e.g. Pod replaced between attempts).
-func (p *Proxy) backendStillCurrent(entry *RouteEntry) bool {
+// retryTarget looks up the current route table entry so a retry skips a dead
+// backend if the Workspace scaled down, and follows a replacement Pod IP if
+// the route table already converged to a newer Ready Pod.
+func (p *Proxy) retryTarget(entry *RouteEntry) (*RouteEntry, bool) {
 	cur, ok := p.store.Table().LookupKey(entry.Key())
-	return ok && cur.Ready && cur.TargetIP == entry.TargetIP && cur.TargetPort == entry.TargetPort
+	if !ok || !cur.Ready || !p.targetAllowed(cur) {
+		return nil, false
+	}
+	return cur, true
 }
 
-// ownerAllowed checks the identity presented by cookies/headers against the
+// ownerAllowed checks every identity presented by cookies/headers against the
 // Workspace owner. Requests without any identity are allowed (the outer Nginx
-// adds them for every real user and for api-server probes).
+// adds them for every real user and for api-server probes). Requiring every
+// present identity value to match prevents bypassing enforcement by spoofing a
+// single matching header alongside a mismatched cookie.
 func (p *Proxy) ownerAllowed(entry *RouteEntry, r *http.Request) bool {
 	ids := identityValues(r)
 	if len(ids) == 0 {
 		return true
 	}
 	for _, id := range ids {
-		if id == "" {
-			continue
-		}
-		if id == entry.Owner || (entry.OA != "" && id == entry.OA) || "ws-"+k8sName(id) == entry.WorkspaceName {
-			return true
+		if !matchesWorkspaceOwner(entry, id) {
+			return false
 		}
 	}
-	return false
+	return true
+}
+
+func matchesWorkspaceOwner(entry *RouteEntry, id string) bool {
+	if id == "" {
+		return true
+	}
+	return id == entry.Owner || (entry.OA != "" && id == entry.OA) || k8sName("ws-"+id) == entry.WorkspaceName
 }
 
 func identityValues(r *http.Request) []string {
@@ -341,40 +377,99 @@ func (p *Proxy) targetAllowed(entry *RouteEntry) bool {
 	return false
 }
 
-// connLimiter caps concurrent connections per Workspace.
+const (
+	connLimiterShards = 64
+	proxyCopyBufSize  = 32 * 1024
+)
+
+// copyBufferPool implements httputil.BufferPool with a sync.Pool of 32 KiB
+// slices so high-QPS API proxying and streaming responses reuse copy buffers
+// instead of allocating 32 KiB per response.
+type copyBufferPool struct {
+	pool sync.Pool
+}
+
+func newCopyBufferPool() *copyBufferPool {
+	return &copyBufferPool{
+		pool: sync.Pool{
+			New: func() any {
+				b := make([]byte, proxyCopyBufSize)
+				return &b
+			},
+		},
+	}
+}
+
+func (p *copyBufferPool) Get() []byte {
+	return *(p.pool.Get().(*[]byte))
+}
+
+func (p *copyBufferPool) Put(b []byte) {
+	if cap(b) < proxyCopyBufSize {
+		return
+	}
+	b = b[:proxyCopyBufSize]
+	p.pool.Put(&b)
+}
+
+type connLimiterShard struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+// connLimiter caps concurrent connections per Workspace using sharded mutexes
+// so high-QPS traffic across distinct Workspaces does not contend on one lock.
 type connLimiter struct {
 	max     int
 	active  atomic.Int64
-	mu      sync.Mutex
-	counts  map[string]int
+	shards  [connLimiterShards]connLimiterShard
 	metrics *Metrics
 }
 
+func newConnLimiter(max int, metrics *Metrics) *connLimiter {
+	l := &connLimiter{max: max, metrics: metrics}
+	for i := range l.shards {
+		l.shards[i].counts = map[string]int{}
+	}
+	return l
+}
+
+func (l *connLimiter) shardFor(key string) *connLimiterShard {
+	// Inline FNV-1a 32-bit hash avoids allocating a hash.Hash or []byte(key).
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return &l.shards[h&(connLimiterShards-1)]
+}
+
 func (l *connLimiter) acquire(key string) (func(), bool) {
-	l.mu.Lock()
-	if l.max > 0 && l.counts[key] >= l.max {
-		l.mu.Unlock()
+	sh := l.shardFor(key)
+	sh.mu.Lock()
+	if l.max > 0 && sh.counts[key] >= l.max {
+		sh.mu.Unlock()
 		return nil, false
 	}
-	l.counts[key]++
-	n := l.active.Add(1)
-	l.mu.Unlock()
+	sh.counts[key]++
+	l.active.Add(1)
+	sh.mu.Unlock()
 	if l.metrics != nil {
-		l.metrics.activeConnections.Set(float64(n))
+		l.metrics.activeConnections.Inc()
 	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			l.mu.Lock()
-			if l.counts[key] <= 1 {
-				delete(l.counts, key)
+			sh.mu.Lock()
+			if sh.counts[key] <= 1 {
+				delete(sh.counts, key)
 			} else {
-				l.counts[key]--
+				sh.counts[key]--
 			}
-			n := l.active.Add(-1)
-			l.mu.Unlock()
+			l.active.Add(-1)
+			sh.mu.Unlock()
 			if l.metrics != nil {
-				l.metrics.activeConnections.Set(float64(n))
+				l.metrics.activeConnections.Dec()
 			}
 		})
 	}, true
@@ -394,7 +489,7 @@ func newStatusWriter(w http.ResponseWriter) *statusWriter {
 }
 
 func (s *statusWriter) WriteHeader(code int) {
-	if s.status == 0 {
+	if s.status == 0 || (s.status >= 100 && s.status < 200) {
 		s.status = code
 	}
 	s.ResponseWriter.WriteHeader(code)

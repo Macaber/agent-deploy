@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -563,5 +565,184 @@ func TestServerSentEventsAreFlushedImmediately(t *testing.T) {
 	next, err := br.ReadString('\n')
 	if err != nil || next != "\n" {
 		t.Fatalf("event separator = %q, err = %v", next, err)
+	}
+}
+
+func TestOwnerCheckRejectsSpoofedMixedIdentityAndLongUserID(t *testing.T) {
+	backendSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) }))
+	defer backendSrv.Close()
+	b := backendFromServer(t, backendSrv)
+
+	longUser := strings.Repeat("a", 62) // "ws-" + 62 chars -> truncated to 63 chars by sanitizeK8sName
+	longWS := k8sName("ws-" + longUser)
+	eU1 := entry("ws-u1", b, true)
+	eU1.OA = "oa-u1"
+	eLong := &RouteEntry{Namespace: "bocomwork", WorkspaceName: longWS, Owner: "other-field", TargetIP: b.ip, TargetPort: b.port, Ready: true}
+
+	p, _ := newTestProxy(t, "bocomcode", []*RouteEntry{eU1, eLong}, func(c *ProxyConfig) { c.EnforceOwner = true })
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+
+	// Legitimate pair: oa cookie matches entry.OA and WorkspaceUser matches entry.Owner.
+	resp := getWithHost(t, srv, "ws-u1.bocomcode", "/", func(req *http.Request) {
+		req.Header.Set("Cookie", "oa=oa-u1; WorkspaceUser=u1")
+		req.Header.Set("OA", "oa-u1")
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("matching oa + WorkspaceUser got %d, want 200", resp.StatusCode)
+	}
+
+	// Spoofed mixed identity: mismatched cookie paired with matching header must be rejected.
+	resp = getWithHost(t, srv, "ws-u1.bocomcode", "/", func(req *http.Request) {
+		req.Header.Set("Cookie", "oa=attacker")
+		req.Header.Set("WorkspaceUser", "u1")
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || resp.Header.Get("X-Gateway-Reason") != reasonOwnerMismatch {
+		t.Fatalf("spoofed mixed identity got %d/%s, want 403/owner-mismatch", resp.StatusCode, resp.Header.Get("X-Gateway-Reason"))
+	}
+
+	// 62-char userID must match the 63-char truncated Workspace name just like api-server.
+	resp = getWithHost(t, srv, longWS+".bocomcode", "/", func(req *http.Request) {
+		req.Header.Set("Cookie", "oa="+longUser)
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("long userID got %d, want 200 (ws=%s)", resp.StatusCode, longWS)
+	}
+}
+
+func TestUpstreamRetrySwitchesToReplacementBackend(t *testing.T) {
+	// Dead port simulates the old Pod disappearing mid-request.
+	deadLst, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadPort := int32(deadLst.Addr().(*net.TCPAddr).Port)
+	deadLst.Close()
+
+	liveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("new-pod"))
+	}))
+	defer liveSrv.Close()
+	liveBackend := backendFromServer(t, liveSrv)
+
+	deadEntry := entry("ws-u1", backend{ip: "127.0.0.1", port: deadPort}, true)
+	p, _ := newTestProxy(t, "bocomcode", []*RouteEntry{deadEntry}, func(c *ProxyConfig) {
+		c.Attempts = 3
+		c.RetryBackoff = 10 * time.Millisecond
+	})
+	// Simulate the route table converging to the replacement Pod before attempt 1's dial error returns.
+	newEntry := entry("ws-u1", liveBackend, true)
+	p.store.table.Store(testTable("bocomcode", newEntry))
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://ws-u1.bocomcode/health", nil)
+	ctx := context.WithValue(req.Context(), attemptKey{}, 1)
+	ctx = context.WithValue(ctx, routeKey{}, deadEntry)
+	p.errorHandler(newStatusWriter(rec), req.WithContext(ctx), io.ErrUnexpectedEOF)
+
+	if rec.Code != http.StatusOK || rec.Body.String() != "new-pod" {
+		t.Fatalf("retry onto replacement pod got %d/%q, want 200/new-pod", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRetryBackoffStopsImmediatelyOnClientCancel(t *testing.T) {
+	deadLst, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadPort := int32(deadLst.Addr().(*net.TCPAddr).Port)
+	deadLst.Close()
+
+	deadEntry := entry("ws-u1", backend{ip: "127.0.0.1", port: deadPort}, true)
+	p, _ := newTestProxy(t, "bocomcode", []*RouteEntry{deadEntry}, func(c *ProxyConfig) {
+		c.Attempts = 3
+		c.RetryBackoff = 5 * time.Second
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+	}()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://ws-u1.bocomcode/health", nil)
+	rctx := context.WithValue(ctx, attemptKey{}, 1)
+	rctx = context.WithValue(rctx, routeKey{}, deadEntry)
+	rw := newStatusWriter(rec)
+
+	start := time.Now()
+	p.errorHandler(rw, req.WithContext(rctx), io.ErrUnexpectedEOF)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("errorHandler did not abort on client cancel, took %v", elapsed)
+	}
+	if rw.reason != reasonClientClosed {
+		t.Fatalf("reason = %q, want %q", rw.reason, reasonClientClosed)
+	}
+}
+
+func TestStatusWriterTracksFinalStatusAfter1xx(t *testing.T) {
+	rec := httptest.NewRecorder()
+	rw := newStatusWriter(rec)
+	rw.WriteHeader(http.StatusEarlyHints)
+	rw.WriteHeader(http.StatusOK)
+	if rw.status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 after 103", rw.status)
+	}
+}
+
+func TestShardedConnLimiterConcurrencyAndCleanup(t *testing.T) {
+	m := NewMetrics()
+	l := newConnLimiter(4, m)
+
+	var wg sync.WaitGroup
+	var rejected atomic.Int64
+	for w := 0; w < 32; w++ {
+		key := fmt.Sprintf("bocomwork/ws-%d", w%8)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				rel, ok := l.acquire(key)
+				if !ok {
+					rejected.Add(1)
+					continue
+				}
+				// Idempotent double release must not double-decrement.
+				rel()
+				rel()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := l.active.Load(); got != 0 {
+		t.Fatalf("active = %d, want 0", got)
+	}
+	if got := testutil.ToFloat64(m.activeConnections); got != 0 {
+		t.Fatalf("activeConnections gauge = %v, want 0", got)
+	}
+	for i := range l.shards {
+		if n := len(l.shards[i].counts); n != 0 {
+			t.Fatalf("shard %d retained %d keys after all releases", i, n)
+		}
+	}
+}
+
+func TestCopyBufferPoolReuses32KiBSlicesAndDropsUndersized(t *testing.T) {
+	pool := newCopyBufferPool()
+	buf := pool.Get()
+	if len(buf) != proxyCopyBufSize {
+		t.Fatalf("len(buf) = %d, want %d", len(buf), proxyCopyBufSize)
+	}
+	// Passing a short slice with full capacity restores full length before pooling.
+	pool.Put(buf[:16])
+	// Undersized buffers must be ignored safely rather than poisoning the pool.
+	pool.Put(make([]byte, 128))
+	next := pool.Get()
+	if len(next) != proxyCopyBufSize {
+		t.Fatalf("len(next) = %d, want %d", len(next), proxyCopyBufSize)
 	}
 }

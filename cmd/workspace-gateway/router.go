@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -169,6 +170,15 @@ type podInfo struct {
 	created  metav1.Time
 }
 
+func (p podInfo) equal(other podInfo) bool {
+	return p.wsKey == other.wsKey &&
+		p.uid == other.uid &&
+		p.ip == other.ip &&
+		p.ready == other.ready &&
+		p.deleting == other.deleting &&
+		p.created.Equal(&other.created)
+}
+
 // routeStore owns the mutable indexes fed by informer events and publishes
 // immutable RouteTable snapshots. Event handling only updates the indexes and
 // marks the store dirty; the actual rebuild is coalesced by Run.
@@ -183,6 +193,7 @@ type routeStore struct {
 	backends   map[string]*backendInfo          // ws key -> Ready backend
 	slices     map[string]map[string]*sliceInfo // ws key -> slice name -> endpoints (endpointslice source)
 	pods       map[string]*podInfo              // ns/pod -> info (pod source)
+	podsDirty  bool                             // true when pods changed and s.backends must be recomputed in rebuild
 
 	dirty  chan struct{}
 	table  atomic.Pointer[RouteTable]
@@ -269,8 +280,7 @@ func (s *routeStore) UpsertWorkspaceAny(obj any) {
 	if !ok || ws == nil {
 		return
 	}
-	s.mu.Lock()
-	s.workspaces[ws.Namespace+"/"+ws.Name] = &workspaceInfo{
+	next := workspaceInfo{
 		name:      ws.Name,
 		namespace: ws.Namespace,
 		owner:     ws.Spec.Owner,
@@ -278,6 +288,13 @@ func (s *routeStore) UpsertWorkspaceAny(obj any) {
 		port:      containerPort(ws),
 		deleting:  ws.DeletionTimestamp != nil,
 	}
+	key := ws.Namespace + "/" + ws.Name
+	s.mu.Lock()
+	if prev := s.workspaces[key]; prev != nil && *prev == next {
+		s.mu.Unlock()
+		return
+	}
+	s.workspaces[key] = &next
 	s.mu.Unlock()
 	s.notify()
 }
@@ -293,6 +310,13 @@ func (s *routeStore) DeleteWorkspaceAny(obj any) {
 	}
 	key := ws.Namespace + "/" + ws.Name
 	s.mu.Lock()
+	_, hasWS := s.workspaces[key]
+	_, hasBackend := s.backends[key]
+	_, hasSlice := s.slices[key]
+	if !hasWS && !hasBackend && !hasSlice {
+		s.mu.Unlock()
+		return
+	}
 	delete(s.workspaces, key)
 	delete(s.backends, key)
 	delete(s.slices, key)
@@ -351,19 +375,41 @@ func (s *routeStore) UpsertSliceAny(obj any) {
 	}
 	s.mu.Lock()
 	m := s.slices[key]
-	if m == nil {
-		m = map[string]*sliceInfo{}
-		s.slices[key] = m
-	}
 	if len(info.endpoints) == 0 {
-		// An empty slice (e.g. scaled to zero) must remove the backend.
+		// An empty slice (e.g. scaled to zero) must remove the backend and
+		// never retain an empty map entry for sleeping Workspaces.
+		if m == nil {
+			s.mu.Unlock()
+			return
+		}
+		if _, existed := m[sl.Name]; !existed {
+			if len(m) == 0 {
+				delete(s.slices, key)
+			}
+			s.mu.Unlock()
+			return
+		}
 		delete(m, sl.Name)
+		if len(m) == 0 {
+			delete(s.slices, key)
+		}
 	} else {
+		if m != nil {
+			if prev := m[sl.Name]; prev != nil && slices.Equal(prev.endpoints, info.endpoints) {
+				s.mu.Unlock()
+				return
+			}
+		} else {
+			m = map[string]*sliceInfo{}
+			s.slices[key] = m
+		}
 		m[sl.Name] = info
 	}
-	s.recomputeFromSlicesLocked(key)
+	changed := s.recomputeFromSlicesLocked(key)
 	s.mu.Unlock()
-	s.notify()
+	if changed {
+		s.notify()
+	}
 }
 
 // DeleteSliceAny is the informer callback for EndpointSlice deletion.
@@ -380,15 +426,27 @@ func (s *routeStore) DeleteSliceAny(obj any) {
 		return
 	}
 	s.mu.Lock()
-	if m := s.slices[key]; m != nil {
-		delete(m, sl.Name)
+	m := s.slices[key]
+	if m == nil {
+		s.mu.Unlock()
+		return
+	}
+	if _, existed := m[sl.Name]; !existed {
 		if len(m) == 0 {
 			delete(s.slices, key)
 		}
+		s.mu.Unlock()
+		return
 	}
-	s.recomputeFromSlicesLocked(key)
+	delete(m, sl.Name)
+	if len(m) == 0 {
+		delete(s.slices, key)
+	}
+	changed := s.recomputeFromSlicesLocked(key)
 	s.mu.Unlock()
-	s.notify()
+	if changed {
+		s.notify()
+	}
 }
 
 func workspaceKeyFromSlice(sl *discoveryv1.EndpointSlice) (string, bool) {
@@ -423,20 +481,32 @@ func firstIPv4(addrs []string) string {
 	return ""
 }
 
-func (s *routeStore) recomputeFromSlicesLocked(key string) {
+func (s *routeStore) recomputeFromSlicesLocked(key string) bool {
 	var best *backendInfo
-	for _, si := range s.slices[key] {
+	bestSlice := ""
+	for sliceName, si := range s.slices[key] {
 		for _, ep := range si.endpoints {
-			if best == nil || (best.port == 0 && ep.port != 0) {
+			if best == nil ||
+				(best.port == 0 && ep.port != 0) ||
+				((best.port != 0) == (ep.port != 0) && (sliceName < bestSlice || (sliceName == bestSlice && ep.ip < best.ip))) {
 				best = &backendInfo{ip: ep.ip, port: ep.port, uid: ep.uid}
+				bestSlice = sliceName
 			}
 		}
 	}
+	prev := s.backends[key]
 	if best == nil {
+		if prev == nil {
+			return false
+		}
 		delete(s.backends, key)
-		return
+		return true
+	}
+	if prev != nil && *prev == *best {
+		return false
 	}
 	s.backends[key] = best
+	return true
 }
 
 // ----------------------------------------------------------------------- Pod
@@ -451,8 +521,7 @@ func (s *routeStore) UpsertPodAny(obj any) {
 	if wsName == "" || p.Labels[workspaceAppLabel] != workspaceAppValue {
 		return
 	}
-	s.mu.Lock()
-	s.pods[p.Namespace+"/"+p.Name] = &podInfo{
+	next := podInfo{
 		wsKey:    p.Namespace + "/" + wsName,
 		uid:      string(p.UID),
 		ip:       p.Status.PodIP,
@@ -460,7 +529,14 @@ func (s *routeStore) UpsertPodAny(obj any) {
 		deleting: p.DeletionTimestamp != nil,
 		created:  p.CreationTimestamp,
 	}
-	s.rebuildBackendsFromPodsLocked()
+	podKey := p.Namespace + "/" + p.Name
+	s.mu.Lock()
+	if prev := s.pods[podKey]; prev != nil && prev.equal(next) {
+		s.mu.Unlock()
+		return
+	}
+	s.pods[podKey] = &next
+	s.podsDirty = true
 	s.mu.Unlock()
 	s.notify()
 }
@@ -474,9 +550,14 @@ func (s *routeStore) DeletePodAny(obj any) {
 	if !ok || p == nil {
 		return
 	}
+	podKey := p.Namespace + "/" + p.Name
 	s.mu.Lock()
-	delete(s.pods, p.Namespace+"/"+p.Name)
-	s.rebuildBackendsFromPodsLocked()
+	if _, existed := s.pods[podKey]; !existed {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.pods, podKey)
+	s.podsDirty = true
 	s.mu.Unlock()
 	s.notify()
 }
@@ -490,9 +571,20 @@ func podReady(p *corev1.Pod) bool {
 	return false
 }
 
+func newerPod(a, b *podInfo) bool {
+	if b == nil {
+		return true
+	}
+	if a.created.Equal(&b.created) {
+		return a.uid > b.uid
+	}
+	return a.created.After(b.created.Time)
+}
+
 // rebuildBackendsFromPodsLocked picks, per Workspace, the newest Ready and
 // non-terminating Pod, then guards against PodIP reuse: when two live Pods
-// claim the same IP, only the newest one may be routed.
+// claim the same IP, only the newest one may be routed. Called once per
+// coalesced rebuild() rather than per Pod event to avoid O(N^2) startup/resync.
 func (s *routeStore) rebuildBackendsFromPodsLocked() {
 	best := map[string]*podInfo{}
 	ipOwner := map[string]*podInfo{}
@@ -500,17 +592,17 @@ func (s *routeStore) rebuildBackendsFromPodsLocked() {
 		if p.deleting || p.ip == "" {
 			continue
 		}
-		if cur := ipOwner[p.ip]; cur == nil || p.created.After(cur.created.Time) {
+		if newerPod(p, ipOwner[p.ip]) {
 			ipOwner[p.ip] = p
 		}
 		if !p.ready {
 			continue
 		}
-		if cur := best[p.wsKey]; cur == nil || p.created.After(cur.created.Time) {
+		if newerPod(p, best[p.wsKey]) {
 			best[p.wsKey] = p
 		}
 	}
-	s.backends = map[string]*backendInfo{}
+	s.backends = make(map[string]*backendInfo, len(best))
 	for key, p := range best {
 		if ipOwner[p.ip] == p {
 			s.backends[key] = &backendInfo{ip: p.ip, uid: p.uid}
@@ -523,6 +615,10 @@ func (s *routeStore) rebuildBackendsFromPodsLocked() {
 // rebuild publishes a new immutable snapshot from the mutable indexes.
 func (s *routeStore) rebuild() {
 	s.mu.Lock()
+	if s.podsDirty {
+		s.rebuildBackendsFromPodsLocked()
+		s.podsDirty = false
+	}
 	t := &RouteTable{
 		domain:         s.domain,
 		byHost:         make(map[string]*RouteEntry, len(s.workspaces)),
@@ -573,8 +669,8 @@ func (s *routeStore) rebuild() {
 
 	s.table.Store(t)
 	s.metrics.rebuilds.Inc()
-	s.metrics.routeEntries.Reset()
-	s.metrics.routeEntries.WithLabelValues("ready").Set(float64(t.ReadyEntries()))
-	s.metrics.routeEntries.WithLabelValues("not_ready").Set(float64(t.Len() - t.ReadyEntries()))
+	readyCount := t.ReadyEntries()
+	s.metrics.routeEntries.WithLabelValues("ready").Set(float64(readyCount))
+	s.metrics.routeEntries.WithLabelValues("not_ready").Set(float64(t.Len() - readyCount))
 	s.metrics.ambiguousHosts.Set(float64(t.AmbiguousNames()))
 }

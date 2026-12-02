@@ -92,6 +92,7 @@ func main() {
 		slog.Error("failed to load kubeconfig", "error", err.Error())
 		os.Exit(1)
 	}
+	configureClientRateLimits(cfg, opts.qps)
 	scheme, err := newScheme()
 	if err != nil {
 		slog.Error("failed to build scheme", "error", err.Error())
@@ -148,6 +149,17 @@ func kubeConfig(path string) (*rest.Config, error) {
 		rules.ExplicitPath = path
 	}
 	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{}).ClientConfig()
+}
+
+// configureClientRateLimits raises client-go's default 5 QPS / 10 Burst cap
+// above --qps so the explicit write limiter actually governs throughput and
+// emergency rollbacks are not silently throttled to 5 QPS.
+func configureClientRateLimits(cfg *rest.Config, writeQPS float64) {
+	if cfg == nil {
+		return
+	}
+	cfg.QPS = float32(max(writeQPS*4, 100))
+	cfg.Burst = max(int(writeQPS*8), 200)
 }
 
 func newScheme() (*runtime.Scheme, error) {
@@ -288,10 +300,18 @@ func deleteIngresses(ctx context.Context, cli client.Client, opts *options, name
 
 func rebuildIngresses(ctx context.Context, cli client.Client, scheme *runtime.Scheme, opts *options, namespaces, phases map[string]struct{}, limiter *rate.Limiter) (migrationSummary, error) {
 	var summary migrationSummary
-	workspaces := &aiv1alpha1.WorkspaceList{}
 	listOpts := namespaceListOptions(namespaces)
+	workspaces := &aiv1alpha1.WorkspaceList{}
 	if err := cli.List(ctx, workspaces, listOpts...); err != nil {
 		return summary, fmt.Errorf("list Workspaces: %w", err)
+	}
+	existingSvcs, err := listServicesSet(ctx, cli, namespaces)
+	if err != nil {
+		return summary, fmt.Errorf("list Services: %w", err)
+	}
+	existingIngs, err := listIngressesMap(ctx, cli, namespaces)
+	if err != nil {
+		return summary, fmt.Errorf("list Ingresses: %w", err)
 	}
 
 	var selected []aiv1alpha1.Workspace
@@ -317,10 +337,9 @@ func rebuildIngresses(ctx context.Context, cli client.Client, scheme *runtime.Sc
 			return summary, err
 		}
 		svcName := ws.Name + "-svc"
-		svc := &corev1.Service{}
-		if err := cli.Get(ctx, client.ObjectKey{Namespace: ws.Namespace, Name: svcName}, svc); err != nil {
+		if _, ok := existingSvcs[ws.Namespace+"/"+svcName]; !ok {
 			summary.skipped++
-			slog.Warn("skipping Workspace without Service", "workspace", ws.Namespace+"/"+ws.Name, "error", err.Error())
+			slog.Warn("skipping Workspace without Service", "workspace", ws.Namespace+"/"+ws.Name, "service", svcName)
 			continue
 		}
 
@@ -330,17 +349,13 @@ func rebuildIngresses(ctx context.Context, cli client.Client, scheme *runtime.Sc
 			slog.Error("failed to set owner reference", "workspace", ws.Namespace+"/"+ws.Name, "error", err.Error())
 			continue
 		}
-		current := &networkingv1.Ingress{}
-		err := cli.Get(ctx, client.ObjectKey{Namespace: desired.Namespace, Name: desired.Name}, current)
+		ingKey := desired.Namespace + "/" + desired.Name
+		current, exists := existingIngs[ingKey]
 		action := ""
 		switch {
-		case apierrors.IsNotFound(err):
+		case !exists:
 			action = "create"
 			current = desired
-		case err != nil:
-			summary.failed++
-			slog.Error("failed to read Ingress", "workspace", ws.Namespace+"/"+ws.Name, "error", err.Error())
-			continue
 		case mergeIngress(current, desired):
 			action = "update"
 		default:
@@ -354,6 +369,10 @@ func rebuildIngresses(ctx context.Context, cli client.Client, scheme *runtime.Sc
 			}
 			if action == "create" {
 				if err := cli.Create(ctx, current); err != nil {
+					if apierrors.IsAlreadyExists(err) {
+						summary.skipped++
+						continue
+					}
 					summary.failed++
 					slog.Error("failed to create Ingress", "workspace", ws.Namespace+"/"+ws.Name, "error", err.Error())
 					continue
@@ -377,6 +396,38 @@ func rebuildIngresses(ctx context.Context, cli client.Client, scheme *runtime.Sc
 		}
 	}
 	return summary, nil
+}
+
+func listServicesSet(ctx context.Context, cli client.Client, namespaces map[string]struct{}) (map[string]struct{}, error) {
+	list := &corev1.ServiceList{}
+	if err := cli.List(ctx, list, namespaceListOptions(namespaces)...); err != nil {
+		return nil, err
+	}
+	out := make(map[string]struct{}, len(list.Items))
+	for i := range list.Items {
+		svc := &list.Items[i]
+		if !inNamespaceFilter(namespaces, svc.Namespace) {
+			continue
+		}
+		out[svc.Namespace+"/"+svc.Name] = struct{}{}
+	}
+	return out, nil
+}
+
+func listIngressesMap(ctx context.Context, cli client.Client, namespaces map[string]struct{}) (map[string]*networkingv1.Ingress, error) {
+	list := &networkingv1.IngressList{}
+	if err := cli.List(ctx, list, namespaceListOptions(namespaces)...); err != nil {
+		return nil, err
+	}
+	out := make(map[string]*networkingv1.Ingress, len(list.Items))
+	for i := range list.Items {
+		ing := list.Items[i].DeepCopy()
+		if !inNamespaceFilter(namespaces, ing.Namespace) {
+			continue
+		}
+		out[ing.Namespace+"/"+ing.Name] = ing
+	}
+	return out, nil
 }
 
 // mergeIngress applies the desired state onto the existing Ingress exactly
