@@ -37,6 +37,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	aiv1alpha1 "github.com/example/workspace-operator/api/v1alpha1"
@@ -62,10 +63,16 @@ func main() {
 	flag.Float64Var(&opts.qps, "qps", 30, "Maximum write requests per second.")
 	flag.IntVar(&opts.batchLimit, "batch-limit", 2000, "Pause after this many writes (0 disables batching).")
 	flag.DurationVar(&opts.batchInterval, "batch-interval", 5*time.Minute, "Pause between batches.")
-	flag.StringVar(&opts.kubeconfig, "kubeconfig", "", "Path to kubeconfig. Defaults to in-cluster config, then ~/.kube/config.")
+	// controller-runtime registers "kubeconfig" on flag.CommandLine from its init();
+	// registering it again here panics with "flag redefined". RegisterFlags is
+	// idempotent and keeps --kubeconfig working for this one-shot tool.
+	ctrlconfig.RegisterFlags(flag.CommandLine)
 	flag.StringVar(&opts.workspaceDomain, "workspace-domain", os.Getenv("WORKSPACE_DOMAIN"),
 		"Domain suffix used by --rebuild (<ws>.<domain>). Required for --rebuild when WORKSPACE_DOMAIN is unset.")
 	flag.Parse()
+	if f := flag.Lookup(ctrlconfig.KubeconfigFlagName); f != nil {
+		opts.kubeconfig = f.Value.String()
+	}
 
 	if opts.doDelete == opts.doRebuild {
 		fmt.Fprintln(os.Stderr, "exactly one of --delete or --rebuild is required")
