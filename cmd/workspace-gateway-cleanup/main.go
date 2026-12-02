@@ -10,6 +10,12 @@
 //	# Phase 1 wave 2: delete the remaining (online) Ingresses off-peak
 //	workspace-gateway-cleanup --delete --phases=Running,Starting,Pending,Failed
 //
+//	# Bounded wave: delete at most 200 of the safest Ingresses
+//	workspace-gateway-cleanup --delete --phases=Sleeping,Stopped --limit=200
+//
+//	# Targeted: delete only the named Workspaces, regardless of phase
+//	workspace-gateway-cleanup --delete --workspaces=ws-123,ws-456
+//
 //	# Rollback: recreate the Ingresses of online Workspaces first
 //	workspace-gateway-cleanup --rebuild --phases=Running,Starting,Pending --workspace-domain=bocomcode
 package main
@@ -47,9 +53,11 @@ import (
 type options struct {
 	doDelete, doRebuild, dryRun   bool
 	namespace, phases, kubeconfig string
+	workspaces                    string
+	workspaceSet                  map[string]struct{}
 	workspaceDomain               string
 	qps                           float64
-	batchLimit                    int
+	batchLimit, limit             int
 	batchInterval                 time.Duration
 }
 
@@ -60,6 +68,9 @@ func main() {
 	flag.BoolVar(&opts.dryRun, "dry-run", false, "Print the plan without writing to the API server.")
 	flag.StringVar(&opts.namespace, "namespace", "", "Comma-separated namespaces to process. Empty means all namespaces.")
 	flag.StringVar(&opts.phases, "phases", "", "Comma-separated Workspace phases to process. Empty means all phases.")
+	flag.StringVar(&opts.workspaces, "workspaces", "",
+		"Comma-separated Workspace names to process (name or namespace/name). Empty means all. Applies to --delete and --rebuild.")
+	flag.IntVar(&opts.limit, "limit", 0, "Maximum number of Workspaces/Ingresses to change in this run. 0 means unlimited.")
 	flag.Float64Var(&opts.qps, "qps", 30, "Maximum write requests per second.")
 	flag.IntVar(&opts.batchLimit, "batch-limit", 2000, "Pause after this many writes (0 disables batching).")
 	flag.DurationVar(&opts.batchInterval, "batch-interval", 5*time.Minute, "Pause between batches.")
@@ -84,6 +95,10 @@ func main() {
 	}
 	if opts.batchLimit < 0 {
 		fmt.Fprintln(os.Stderr, "--batch-limit must not be negative")
+		os.Exit(2)
+	}
+	if opts.limit < 0 {
+		fmt.Fprintln(os.Stderr, "--limit must not be negative")
 		os.Exit(2)
 	}
 	opts.workspaceDomain = strings.Trim(strings.TrimSpace(opts.workspaceDomain), ".")
@@ -116,6 +131,7 @@ func main() {
 
 	namespaces := stringSet(opts.namespace)
 	phases := stringSet(opts.phases)
+	opts.workspaceSet = stringSet(opts.workspaces)
 	limiter := rate.NewLimiter(rate.Limit(opts.qps), max(1, int(opts.qps)))
 
 	var summary migrationSummary
@@ -214,6 +230,28 @@ func phaseAllowed(phases map[string]struct{}, phase aiv1alpha1.WorkspacePhase) b
 	return ok
 }
 
+// workspaceAllowed applies --workspaces. An entry may be a bare Workspace name
+// or namespace/name; a bare name matches in every selected namespace.
+func workspaceAllowed(filter map[string]struct{}, namespace, name string) bool {
+	if len(filter) == 0 {
+		return true
+	}
+	if _, ok := filter[namespace+"/"+name]; ok {
+		return true
+	}
+	_, ok := filter[name]
+	return ok
+}
+
+// applyLimit truncates a sorted plan so one run cannot exceed --limit. It
+// returns the number of entries to process.
+func applyLimit(limit, total int) int {
+	if limit > 0 && total > limit {
+		return limit
+	}
+	return total
+}
+
 // workspaceNameFromIngress derives the owning Workspace from the Ingress. The
 // workspace label is authoritative; the name suffix is the fallback for objects
 // created before the label existed.
@@ -259,6 +297,9 @@ func deleteIngresses(ctx context.Context, cli client.Client, opts *options, name
 		if !inNamespaceFilter(namespaces, ing.Namespace) || !managedWorkspaceIngress(&ing) {
 			continue
 		}
+		if !workspaceAllowed(opts.workspaceSet, ing.Namespace, workspaceNameFromIngress(&ing)) {
+			continue
+		}
 		phase := wsPhases[ing.Namespace+"/"+workspaceNameFromIngress(&ing)]
 		if !phaseAllowed(phases, phase) {
 			continue
@@ -271,7 +312,11 @@ func deleteIngresses(ctx context.Context, cli client.Client, opts *options, name
 		}
 		return cmp.Compare(a.ing.Namespace+"/"+a.ing.Name, b.ing.Namespace+"/"+b.ing.Name)
 	})
-	slog.Info("delete plan", "candidates", len(candidates), "dry_run", opts.dryRun)
+	matched := len(candidates)
+	if n := applyLimit(opts.limit, matched); n < matched {
+		candidates = candidates[:n]
+	}
+	slog.Info("delete plan", "candidates", len(candidates), "matched", matched, "limit", opts.limit, "dry_run", opts.dryRun)
 
 	done := 0
 	for i := range candidates {
@@ -327,6 +372,9 @@ func rebuildIngresses(ctx context.Context, cli client.Client, scheme *runtime.Sc
 		if ws.DeletionTimestamp != nil || !inNamespaceFilter(namespaces, ws.Namespace) || !phaseAllowed(phases, ws.Status.Phase) {
 			continue
 		}
+		if !workspaceAllowed(opts.workspaceSet, ws.Namespace, ws.Name) {
+			continue
+		}
 		selected = append(selected, ws)
 	}
 	slices.SortFunc(selected, func(a, b aiv1alpha1.Workspace) int {
@@ -335,7 +383,11 @@ func rebuildIngresses(ctx context.Context, cli client.Client, scheme *runtime.Sc
 		}
 		return cmp.Compare(a.Namespace+"/"+a.Name, b.Namespace+"/"+b.Name)
 	})
-	slog.Info("rebuild plan", "candidates", len(selected), "dry_run", opts.dryRun)
+	matched := len(selected)
+	if n := applyLimit(opts.limit, matched); n < matched {
+		selected = selected[:n]
+	}
+	slog.Info("rebuild plan", "candidates", len(selected), "matched", matched, "limit", opts.limit, "dry_run", opts.dryRun)
 
 	done := 0
 	for i := range selected {

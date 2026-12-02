@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -117,6 +118,151 @@ func TestPhaseAllowed(t *testing.T) {
 	}
 	if !phaseAllowed(nil, aiv1alpha1.WorkspaceRunning) {
 		t.Fatal("an empty filter must allow every phase")
+	}
+}
+
+func TestWorkspaceAllowed(t *testing.T) {
+	filter := stringSet("ws-a, bocomwork/ws-b")
+	if !workspaceAllowed(nil, "anything", "ws-x") {
+		t.Fatal("an empty filter must allow every Workspace")
+	}
+	if !workspaceAllowed(filter, "other", "ws-a") {
+		t.Fatal("a bare name must match in any namespace")
+	}
+	if !workspaceAllowed(filter, "bocomwork", "ws-b") {
+		t.Fatal("namespace/name must match the fully qualified Workspace")
+	}
+	if workspaceAllowed(filter, "other", "ws-b") {
+		t.Fatal("namespace/name must not match a different namespace")
+	}
+	if workspaceAllowed(filter, "bocomwork", "ws-c") {
+		t.Fatal("an unlisted Workspace must be filtered out")
+	}
+}
+
+func newCleanupFixture(t *testing.T) client.Client {
+	t.Helper()
+	scheme, err := newScheme()
+	if err != nil {
+		t.Fatalf("newScheme: %v", err)
+	}
+	type fixture struct {
+		name  string
+		phase aiv1alpha1.WorkspacePhase
+		svc   bool
+	}
+	items := []fixture{
+		{name: "ws-sleep-1", phase: aiv1alpha1.WorkspaceSleeping},
+		{name: "ws-sleep-2", phase: aiv1alpha1.WorkspaceSleeping},
+		{name: "ws-run", phase: aiv1alpha1.WorkspaceRunning, svc: true},
+	}
+	var objects []client.Object
+	for _, item := range items {
+		objects = append(objects,
+			&aiv1alpha1.Workspace{
+				ObjectMeta: metav1.ObjectMeta{Name: item.name, Namespace: "bocomwork"},
+				Spec:       aiv1alpha1.WorkspaceSpec{Owner: "u-" + item.name},
+				Status:     aiv1alpha1.WorkspaceStatus{Phase: item.phase},
+			},
+			&networkingv1.Ingress{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      item.name + "-ingress",
+					Namespace: "bocomwork",
+					Labels:    map[string]string{"app": "workspace", "workspace": item.name},
+				},
+			},
+		)
+		if item.svc {
+			objects = append(objects, &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: item.name + "-svc", Namespace: "bocomwork"},
+			})
+		}
+	}
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+}
+
+func remainingIngresses(t *testing.T, cli client.Client) []string {
+	t.Helper()
+	list := &networkingv1.IngressList{}
+	if err := cli.List(context.Background(), list, client.InNamespace("bocomwork")); err != nil {
+		t.Fatalf("list Ingresses: %v", err)
+	}
+	names := make([]string, 0, len(list.Items))
+	for i := range list.Items {
+		names = append(names, list.Items[i].Name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+func TestDeleteHonorsLimit(t *testing.T) {
+	cli := newCleanupFixture(t)
+	opts := &options{doDelete: true, qps: 100, limit: 2}
+	summary, err := deleteIngresses(
+		context.Background(),
+		cli,
+		opts,
+		map[string]struct{}{"bocomwork": {}},
+		nil,
+		rate.NewLimiter(rate.Inf, 1),
+	)
+	if err != nil {
+		t.Fatalf("deleteIngresses: %v", err)
+	}
+	if summary.changed != 2 {
+		t.Fatalf("changed = %d, want 2", summary.changed)
+	}
+	// Sleeping sorts first, so the two sleeping Ingresses are the ones removed.
+	if got := remainingIngresses(t, cli); !slices.Equal(got, []string{"ws-run-ingress"}) {
+		t.Fatalf("remaining = %v, want [ws-run-ingress]", got)
+	}
+}
+
+func TestDeleteHonorsWorkspaceFilter(t *testing.T) {
+	cli := newCleanupFixture(t)
+	opts := &options{doDelete: true, qps: 100, workspaceSet: stringSet("ws-run")}
+	summary, err := deleteIngresses(
+		context.Background(),
+		cli,
+		opts,
+		map[string]struct{}{"bocomwork": {}},
+		nil,
+		rate.NewLimiter(rate.Inf, 1),
+	)
+	if err != nil {
+		t.Fatalf("deleteIngresses: %v", err)
+	}
+	if summary.changed != 1 {
+		t.Fatalf("changed = %d, want 1", summary.changed)
+	}
+	want := []string{"ws-sleep-1-ingress", "ws-sleep-2-ingress"}
+	if got := remainingIngresses(t, cli); !slices.Equal(got, want) {
+		t.Fatalf("remaining = %v, want %v", got, want)
+	}
+}
+
+func TestRebuildHonorsLimit(t *testing.T) {
+	cli := newCleanupFixture(t)
+	scheme, err := newScheme()
+	if err != nil {
+		t.Fatalf("newScheme: %v", err)
+	}
+	opts := &options{doRebuild: true, workspaceDomain: "bocomcode", qps: 100, limit: 1}
+	summary, err := rebuildIngresses(
+		context.Background(),
+		cli,
+		scheme,
+		opts,
+		map[string]struct{}{"bocomwork": {}},
+		nil,
+		rate.NewLimiter(rate.Inf, 1),
+	)
+	if err != nil {
+		t.Fatalf("rebuildIngresses: %v", err)
+	}
+	// Only ws-run has a Service, and limit=1 keeps the first candidate.
+	if summary.changed != 1 {
+		t.Fatalf("changed = %d, want 1", summary.changed)
 	}
 }
 
