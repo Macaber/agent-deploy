@@ -659,23 +659,39 @@ kubectl -n kube-system get daemonset node-local-dns --ignore-not-found
 
 **过期不断网，但护不住**：保护区是**禁达区**——guard 在 iptables 层直接 REJECT（`internal/egress/guard.go:43`），白名单直连规则配了保护区目标也会被拒收（`internal/egress/policy.go:55`）。清单缺了新节点 IP：legacy 模式无影响；allowlist 模式下 Pod 能直连该节点（本该禁达的内网没禁）。**不产生任何告警，是静默的保护缺口**——只能靠流程兜底：扩缩容或网络调整当天更新本清单。
 
-**更新步骤（两处同步改，值必须完全一致，缺一不可）**：
+**更新步骤（v1.0.46 起：只有一个来源 `workspace-egress-boundary`，改一处、重启两边）**：
+
+> v1.0.46 起 Operator 的 `EGRESS_PROTECTED_CIDRS` 改为 `valueFrom` 读同一 ConfigMap（见 [egress-env-into-installer.md](egress-env-into-installer.md) 文首更新），**不再用 `kubectl set env`**——那样会被下一次 `kubectl apply -f install.yaml` 冲掉，且与 ConfigMap 脱节。v1.0.45 及更早的线上仍需按文末"旧版"两处同步改。
 
 ```bash
 NEW_CIDRS='<新完整串：Pod网段,Service网段,节点IP/32…,管理网段>'
-# 1) Operator 侧（NetworkPolicy 生成用，与步骤 10 同一变量）
-kubectl -n agent-deploy-system set env deployment/agent-deploy-controller-manager EGRESS_PROTECTED_CIDRS="$NEW_CIDRS"
-kubectl -n agent-deploy-system rollout status deployment/agent-deploy-controller-manager --timeout=180s
-# 2) guard 侧（boundary ConfigMap → 重启生效）
-kubectl -n agent-deploy-system edit cm workspace-egress-boundary
-#   （把 EGRESS_PROTECTED_CIDRS 改成与上面 NEW_CIDRS 完全一致的串）
+# 1) 改 ConfigMap（Operator 与 guard 的唯一来源）
+kubectl -n agent-deploy-system patch cm workspace-egress-boundary --type merge -p "{\"data\":{\"EGRESS_PROTECTED_CIDRS\":\"$NEW_CIDRS\"}}"
+kubectl -n agent-deploy-system get cm workspace-egress-boundary -o jsonpath='{.data.EGRESS_PROTECTED_CIDRS}'; echo   # 核对
+# 2) guard 侧（envFrom 在 Pod 启动时读 → 重启生效）
 kubectl -n agent-deploy-system rollout restart deployment/workspace-egress
 kubectl -n agent-deploy-system rollout status deployment/workspace-egress --timeout=180s
-# 3) 验证：guard init 容器无 fail（exit 0），代理 Pod 全部 Ready
+# 3) Operator 侧（valueFrom 同样只在 Pod 启动时读 → 重启生效）
+kubectl -n agent-deploy-system rollout restart deployment/agent-deploy-controller-manager
+kubectl -n agent-deploy-system rollout status deployment/agent-deploy-controller-manager --timeout=300s
+# 4) 验证：guard init 容器无 fail（exit 0），代理 Pod 全部 Ready；Operator 日志无 invalid protected network
 kubectl -n agent-deploy-system get pods -o wide
+kubectl -n agent-deploy-system logs -l control-plane=controller-manager -c manager --since=5m | grep -ciE 'invalid protected network|protected network inventory'   # 期望 0
 ```
 
 同步两件小事：发布目录里的 `egress-install.<集群>.yaml` 源文件也改一份（留档一致）；若 4.3 的参数表（附录 A）还在用，同步更新节点清单行。
+
+<details><summary>旧版（v1.0.45 及更早的线上 Operator，env 还是字面量）</summary>
+
+```bash
+kubectl -n agent-deploy-system set env deployment/agent-deploy-controller-manager EGRESS_PROTECTED_CIDRS="$NEW_CIDRS"
+kubectl -n agent-deploy-system rollout status deployment/agent-deploy-controller-manager --timeout=180s
+kubectl -n agent-deploy-system edit cm workspace-egress-boundary   # 改成与上面完全一致的串
+kubectl -n agent-deploy-system rollout restart deployment/workspace-egress
+kubectl -n agent-deploy-system rollout status deployment/workspace-egress --timeout=180s
+```
+
+</details>
 
 ## 附录 A：双集群参数表（投产当天填/核）
 

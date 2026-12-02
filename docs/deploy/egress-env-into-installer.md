@@ -1,5 +1,14 @@
 # 下次投产：把 EGRESS 环境变量三件套纳入 install.yaml（执行指令书）
 
+> **⚠️ 2026-12-01 更新：步骤 3（按集群 sed 填占位符）已废止。**
+> `EGRESS_PROTECTED_CIDRS` 在 `config/manager/manager.yaml` / `deploy/install.yaml` 中已改为
+> `valueFrom.configMapKeyRef`（`workspace-egress-boundary` / `EGRESS_PROTECTED_CIDRS`，`optional: true`），
+> 与 egress-guard 读同一个 ConfigMap。**install.yaml 从此一份通用、两集群零差异，不再需要 install-old/new.yaml。**
+> 唯一前置：目标集群已装 egress（`egress-install.<集群>.yaml` 已 apply，boundary ConfigMap 存在）；
+> 改 boundary 的值后需 `kubectl -n agent-deploy-system rollout restart deploy/agent-deploy-controller-manager` 才会生效。
+> 万一 ConfigMap 缺失：用该集群 `egress-install.<集群>.yaml` 里的值补建 ConfigMap（见 `docs/workspace_gateway_design.md` §5.2），**不要**再 sed install.yaml。
+> 下文保留为历史记录；投产 diff 门禁改为：`EGRESS_PROTECTED_CIDRS` 一项预期出现 `- value:` / `+ valueFrom:` 五行替换。
+
 > **本文档写给执行者（人或 AI 模型）**：用户会说"读这个文档并执行"。按步骤做，每步带验证，不要跳步。
 > 背景速览：2026-11-20 投产时，EGRESS 三件套只靠 `kubectl set env`（手册步骤 10）注入线上，install.yaml 文件里没有——谁将来 apply 一次 install.yaml，env 整份对齐就会**静默删掉这三件套**（EGRESS_ENABLED 消失 = 接管关闭，无告警）。本任务一次性治本：把三件套写进 kustomize 源头，让生成的 install.yaml 与线上终态一致。
 
@@ -60,7 +69,7 @@ GOWORK=off make build-installer IMG=workspace-operator:<本次tag>
 
 验证：`deploy/install.yaml` 的 env 段出现三件套，镜像 tag 正确，无 WARNING 头残留（生成是覆盖式）。
 
-## 步骤 3：按集群填占位符（每个集群的发布目录各做一次）
+## 步骤 3：按集群填占位符（每个集群的发布目录各做一次）—— **已废止，见文首 2026-12-01 更新**
 
 占位符的值 = 该集群 `egress-install.<集群名>.yaml` 里 `EGRESS_PROTECTED_CIDRS` 的值（ConfigMap data 段，2026-11-17 定稿版在 L129 附近）——**逐字符一致，不要重新拼**：
 

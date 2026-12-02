@@ -120,6 +120,14 @@ build: manifests generate fmt vet ## Build manager binary.
 run: manifests generate fmt vet ## Run a controller from your host.
 	go run ./cmd/main.go
 
+.PHONY: workspace-gateway
+workspace-gateway: ## Build the unified workspace-gateway binary.
+	go build -buildvcs=false -o bin/workspace-gateway ./cmd/workspace-gateway
+
+.PHONY: workspace-gateway-cleanup
+workspace-gateway-cleanup: ## Build the migration/rollback CLI.
+	go build -buildvcs=false -o bin/workspace-gateway-cleanup ./cmd/workspace-gateway-cleanup
+
 # If you wish to build the manager image targeting other platforms you can use the --platform flag.
 # (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.
 # More info: https://docs.docker.com/develop/develop-images/build_enhancements/
@@ -144,6 +152,13 @@ OSS_MIGRATE_PLATFORM ?= linux/amd64
 docker-build-oss-migrate-server: ## Build the oss-migrate-server image (Deployment; OSS to OSS data migration, embeds portal.html, bundles ossutil).
 	$(CONTAINER_TOOL) build --platform $(OSS_MIGRATE_PLATFORM) -f Dockerfile.oss-migrate-server -t $(OSS_MIGRATE_IMG) .
 
+GATEWAY_IMG ?= workspace-gateway:latest
+GATEWAY_PLATFORM ?= linux/amd64
+
+.PHONY: docker-build-workspace-gateway
+docker-build-workspace-gateway: ## Build the unified workspace-gateway image.
+	$(CONTAINER_TOOL) build --platform $(GATEWAY_PLATFORM) -f Dockerfile.workspace-gateway -t $(GATEWAY_IMG) .
+
 ##@ Build & save images (docker build --platform + docker save to deploy/)
 
 # Shared knobs for the convenience targets below.
@@ -159,6 +174,13 @@ workspace-operator: ## Build workspace-operator:<VERSION> (linux/amd64) and save
 	@mkdir -p $(IMAGE_DIR)
 	$(CONTAINER_TOOL) save -o $(IMAGE_DIR)/workspace-operator.tar workspace-operator:$(VERSION)
 	@echo ">> built workspace-operator:$(VERSION) -> $(IMAGE_DIR)/workspace-operator.tar"
+
+.PHONY: workspace-gateway-image
+workspace-gateway-image: ## Build workspace-gateway:<VERSION> (linux/amd64) and save to deploy/workspace-gateway.tar
+	$(CONTAINER_TOOL) build --platform $(PLATFORM) -f Dockerfile.workspace-gateway -t workspace-gateway:$(VERSION) .
+	@mkdir -p $(IMAGE_DIR)
+	$(CONTAINER_TOOL) save -o $(IMAGE_DIR)/workspace-gateway.tar workspace-gateway:$(VERSION)
+	@echo ">> built workspace-gateway:$(VERSION) -> $(IMAGE_DIR)/workspace-gateway.tar"
 
 .PHONY: api-server
 # api-server embeds cmd/api-server/portal.html (a prebuilt Vite bundle). Rebuild

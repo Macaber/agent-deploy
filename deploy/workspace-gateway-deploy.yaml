@@ -1,0 +1,227 @@
+# workspace-gateway: the unified entry gateway for Workspace HTTP traffic.
+# Design: docs/workspace_gateway_design.md (Task Package B).
+#
+# HARD CONSTRAINT: the gateway Pod must NOT carry the labels
+#   app.kubernetes.io/managed-by=workspace-operator
+#   workspace.bocom.io/egress-version
+# They select a Pod into the Workspace egress NetworkPolicy, which denies the
+# Pod CIDR range; with them the gateway cannot reach a single Workspace Pod.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: workspace-gateway
+  namespace: agent-deploy-system
+  labels:
+    app.kubernetes.io/name: workspace-gateway
+    app.kubernetes.io/component: gateway
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: workspace-gateway
+rules:
+  - apiGroups: ["ai.example.com"]
+    resources: ["workspaces"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: workspace-gateway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: workspace-gateway
+subjects:
+  - kind: ServiceAccount
+    name: workspace-gateway
+    namespace: agent-deploy-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: workspace-gateway
+  namespace: agent-deploy-system
+  labels:
+    app.kubernetes.io/name: workspace-gateway
+    app.kubernetes.io/component: gateway
+spec:
+  # Fixed at 4 for Phase 1. CPU-based HPA does not react to idle long-lived
+  # connections; add an HPA on active connections once the baseline is known.
+  replicas: 4
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: workspace-gateway
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: workspace-gateway
+        app.kubernetes.io/component: gateway
+    spec:
+      serviceAccountName: workspace-gateway
+      # On SIGTERM the binary flips readiness, keeps serving for --drain-delay
+      # (5s) so the Service drops this replica, then closes the listener and
+      # waits up to --shutdown-grace (50s) for in-flight and WebSocket
+      # connections. 5s + 50s must stay below this grace period. There is no
+      # preStop hook on purpose: the image is distroless and has no `sleep`.
+      # Long-lived connections still open when the grace ends are cut and rely
+      # on client reconnect (design R6).
+      terminationGracePeriodSeconds: 65
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: workspace-gateway
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: workspace-gateway:v0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --listen-addr=:8080
+            - --ops-addr=:9090
+            - --max-conns-per-workspace=200
+            - --max-body-mb=100
+            - --upstream-attempts=3
+            - --upstream-dial-timeout=10s
+            - --drain-delay=5s
+            - --shutdown-grace=50s
+            # Start in observe mode; flip to true once owner_mismatch_total
+            # has stayed at zero for the grey-release period.
+            - --enforce-owner-cookie=false
+          env:
+            - name: WORKSPACE_DOMAIN
+              value: "bocomcode"
+            - name: DEFAULT_NAMESPACE
+              value: "bocomwork"
+            # Phase 1: endpointslice (existing Services untouched).
+            # Phase 2: pod (after --disable-per-workspace-service).
+            - name: BACKEND_SOURCE
+              value: "endpointslice"
+            - name: GOMEMLIMIT
+              value: "1600MiB"
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: ops
+              containerPort: 9090
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: ops
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: ops
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: workspace-gateway
+  namespace: agent-deploy-system
+  labels:
+    app.kubernetes.io/name: workspace-gateway
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: workspace-gateway
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+    # Prometheus discovers targets through Service endpoints (deploy/prometheus/
+    # uses role: endpoints + port name), so the ops port must be exposed here.
+    - name: metrics
+      port: 9090
+      targetPort: ops
+      protocol: TCP
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: workspace-gateway
+  namespace: agent-deploy-system
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: workspace-gateway
+---
+# The single static Ingress that replaces the per-Workspace Ingress objects.
+# nginx prefers exact server_names over this wildcard, so existing
+# <ws>-ingress objects keep their traffic until they are removed one by one.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: workspace-unified-wildcard-ingress
+  namespace: agent-deploy-system
+  labels:
+    app.kubernetes.io/name: workspace-gateway
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "false"
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "10"
+    nginx.ingress.kubernetes.io/proxy-body-size: "100m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "86400"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "86400"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+    # Only retry when the gateway itself cannot be reached. The gateway's 503
+    # (sleeping / not ready) is intentional and is handled by the caller.
+    nginx.ingress.kubernetes.io/proxy-next-upstream: "error timeout"
+    nginx.ingress.kubernetes.io/proxy-next-upstream-tries: "3"
+    # No per-IP limit-connections here: every request arrives from the outer
+    # Nginx IP, so a per-IP limit would cap the whole site. The gateway limits
+    # per Workspace instead.
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: "*.bocomcode"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: workspace-gateway
+                port:
+                  number: 8080

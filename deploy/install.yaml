@@ -927,6 +927,8 @@ spec:
         - --leader-elect
         - --default-run-as-user=0
         - --health-probe-bind-address=:8081
+        - --disable-per-workspace-ingress=true
+        - --unified-gateway-namespaces=bocomwork
         command:
         - /manager
         env:
@@ -941,8 +943,12 @@ spec:
         - name: EGRESS_CONFIG_NAMESPACE
           value: agent-deploy-system
         - name: EGRESS_PROTECTED_CIDRS
-          value: __CLUSTER_PROTECTED_CIDRS__
-        image: workspace-operator:v1.0.45.1
+          valueFrom:
+            configMapKeyRef:
+              key: EGRESS_PROTECTED_CIDRS
+              name: workspace-egress-boundary
+              optional: true
+        image: workspace-operator:v1.0.46
         livenessProbe:
           httpGet:
             path: /healthz

@@ -21,7 +21,9 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -111,6 +113,14 @@ func main() {
 			"{namespace, podSelector, ports} rules (same schema as spec.networkPolicy.allowedNamespaces). "+
 			"Defaults to the NETPOL_ALLOWED_NAMESPACES environment variable. Example: "+
 			`[{"namespace":"monitoring","podSelector":{"app.kubernetes.io/name":"otel-collector"},"ports":[4318]}]`)
+	var disablePerWorkspaceIngress bool
+	flag.BoolVar(&disablePerWorkspaceIngress, "disable-per-workspace-ingress", envBool("DISABLE_PER_WORKSPACE_INGRESS"),
+		"Stop creating <ws>-ingress objects because workspace-gateway serves the wildcard host. "+
+			"Defaults to the DISABLE_PER_WORKSPACE_INGRESS environment variable.")
+	var unifiedGatewayNamespaces string
+	flag.StringVar(&unifiedGatewayNamespaces, "unified-gateway-namespaces", os.Getenv("UNIFIED_GATEWAY_NAMESPACES"),
+		"Comma-separated namespaces the ingress switch applies to. Empty means every namespace. "+
+			"Workspaces annotated with ai.example.com/unified-gateway=true are always skipped.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -124,8 +134,16 @@ func main() {
 		setupLog.Error(err, "Invalid --netpol-allowed-namespaces (or NETPOL_ALLOWED_NAMESPACES environment variable)")
 		os.Exit(1)
 	}
+	unifiedGatewayNS := parseNamespaceSet(unifiedGatewayNamespaces)
 	if len(globalAllowedNamespaces) > 0 {
 		setupLog.Info("Controller-wide NetworkPolicy egress exceptions enabled", "rules", len(globalAllowedNamespaces))
+	}
+	if disablePerWorkspaceIngress {
+		scope := "all namespaces"
+		if len(unifiedGatewayNS) > 0 {
+			scope = strings.Join(slices.Sorted(maps.Keys(unifiedGatewayNS)), ",")
+		}
+		setupLog.Info("Per-Workspace Ingress disabled: workspace-gateway serves these Workspaces", "namespaces", scope)
 	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
@@ -253,6 +271,8 @@ func main() {
 		MaxConcurrentReconciles:     maxConcurrentReconciles,
 		DefaultRunAsUser:            defaultRunAsUser,
 		ActiveInstancesSyncInterval: activeInstancesSyncInterval,
+		DisablePerWorkspaceIngress:  disablePerWorkspaceIngress,
+		UnifiedGatewayNamespaces:    unifiedGatewayNS,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "workspace")
 		os.Exit(1)
@@ -293,6 +313,34 @@ func parseNamespaceRuleJSON(raw string) ([]aiv1alpha1.WorkspaceNetworkPolicyName
 		}
 	}
 	return rules, nil
+}
+
+// parseNamespaceSet parses the comma-separated --unified-gateway-namespaces
+// value. nil means "all namespaces".
+func parseNamespaceSet(raw string) map[string]struct{} {
+	var out map[string]struct{}
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]struct{})
+		}
+		out[part] = struct{}{}
+	}
+	return out
+}
+
+// envBool reads a boolean environment variable. Invalid or empty values are
+// false, matching the flag default.
+func envBool(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 // stripCachedObject drops fields the controller never reads before an object

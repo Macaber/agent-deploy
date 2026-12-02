@@ -258,3 +258,38 @@ func TestParseNamespaceRuleJSON(t *testing.T) {
 		}
 	})
 }
+
+func TestParseNamespaceSet(t *testing.T) {
+	if got := parseNamespaceSet(""); got != nil {
+		t.Fatalf("empty value must be nil (all namespaces), got %v", got)
+	}
+	if got := parseNamespaceSet(" , "); got != nil {
+		t.Fatalf("blank value must be nil (all namespaces), got %v", got)
+	}
+	got := parseNamespaceSet(" bocomwork, team-a,,team-b ")
+	want := map[string]struct{}{"bocomwork": {}, "team-a": {}, "team-b": {}}
+	if len(got) != len(want) {
+		t.Fatalf("parseNamespaceSet() = %v, want %v", got, want)
+	}
+	for ns := range want {
+		if _, ok := got[ns]; !ok {
+			t.Fatalf("namespace %q missing from %v", ns, got)
+		}
+	}
+}
+
+func TestEnvBool(t *testing.T) {
+	cases := map[string]bool{"": false, "0": false, "false": false, "no": false, "TRUE": true, "1": true, " yes ": true, "on": true, "garbage": false}
+	for raw, want := range cases {
+		t.Run("value="+raw, func(t *testing.T) {
+			t.Setenv("DISABLE_PER_WORKSPACE_INGRESS", raw)
+			if got := envBool("DISABLE_PER_WORKSPACE_INGRESS"); got != want {
+				t.Fatalf("envBool(%q) = %v, want %v", raw, got, want)
+			}
+		})
+	}
+	t.Setenv("DISABLE_PER_WORKSPACE_INGRESS", "true")
+	if !envBool("DISABLE_PER_WORKSPACE_INGRESS") {
+		t.Fatal("expected the switch to be read from the environment")
+	}
+}
