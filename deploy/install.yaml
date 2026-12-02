@@ -927,6 +927,8 @@ spec:
         - --leader-elect
         - --default-run-as-user=0
         - --health-probe-bind-address=:8081
+        - --disable-per-workspace-ingress=true
+        - --unified-gateway-namespaces=bocomwork
         command:
         - /manager
         env:
