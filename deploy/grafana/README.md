@@ -3,6 +3,7 @@
 ## 内容
 
 - `dashboards/workspace-operator.json`：Grafana 看板 **「Workspace Operator - 规模与调谐水位」**。
+- `dashboards/workspace-gateway.json`：Grafana 专属看板 **「Workspace Gateway - 统一入口网关与实例分布」**（支持 `$cluster` 与 `$pod` 筛选，按 4 个副本拆分展示负载均衡、路由表一致性、状态码/延迟与 Go 进程资源）。
 
 > **接入 Prometheus 的完整操作步骤**（ServiceMonitor / 原生 scrape_configs /
 > 集群外 Prometheus、验证与排错）见 **`../prometheus/README.md`** 及同目录的
@@ -189,8 +190,11 @@ Prometheus 侧只需一条最简抓取规则，不需要 `bearer_token_file`，�
 
 ## 导入看板
 
-Grafana → Dashboards → New → Import → 上传 `dashboards/workspace-operator.json`，
-选择 Prometheus 数据源即可（uid 固定为 `workspace-operator`）。
+Grafana → Dashboards → New → Import → 分别上传：
+- `dashboards/workspace-operator.json`（`uid` 固定为 `workspace-operator`）
+- `dashboards/workspace-gateway.json`（`uid` 固定为 `workspace-gateway`，支持按 Pod 实例拆分观测 4 副本网关）
+
+选择接入的 Prometheus 数据源即可（重复导入直接覆盖，不会产生重复看板）。
 
 ## 引擎类面板怎么读
 

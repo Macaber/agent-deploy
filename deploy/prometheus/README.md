@@ -46,9 +46,9 @@ workspace_reconcile_duration_seconds_bucket{le="0.1"} 123
 
 | 你的 Prometheus 是 | 用哪个方案 | 文件 |
 | --- | --- | --- |
-| prometheus-operator / kube-prometheus-stack / ACK 的 ack-prometheus-operator | **方案 A：ServiceMonitor** | `servicemonitor.yaml` |
-| 自己写的 `prometheus.yml`（原生 Prometheus） | **方案 B：scrape_configs** | `prometheus-scrape.yaml` |
-| 不在这个集群里（外部 Prometheus） | **方案 C：暴露到集群外** | `metrics-external-service.yaml` + `prometheus-scrape-external.yaml` |
+| prometheus-operator / kube-prometheus-stack / ACK 的 ack-prometheus-operator | **方案 A：ServiceMonitor** | `servicemonitor.yaml`（网关见 `servicemonitor-workspace-gateway.yaml`） |
+| 自己写的 `prometheus.yml`（原生 Prometheus） | **方案 B：scrape_configs** | `prometheus-scrape.yaml`（含 `workspace-gateway` job） |
+| 不在这个集群里（外部 Prometheus） | **方案 C：暴露到集群外**（仅 Operator）<br>**方案 D：集群内轻量 Agent 推送**（**推荐**，同时覆盖 Operator + Gateway） | `metrics-external-service.yaml` + `prometheus-scrape-external.yaml`<br>`prometheus-agent-deploy.yaml` |
 
 ## 方案 A：ServiceMonitor（Prometheus Operator）
 
@@ -290,6 +290,65 @@ curl -s http://127.0.0.1:8080/metrics | grep '^workspace_'
 能通说明指标本身没问题，问题在暴露方式或安全组。
 
 
+## 方案 D：外部 Prometheus 接入（集群内轻量 Agent 统一推送，推荐）
+
+### 为什么推荐用集群内 Prometheus Agent 统一替代 NodePort？
+
+`workspace-operator` 只有 1 个活跃 Leader（且备副本内置透明代理），外部 Prometheus 抓单个 NodePort 拿到的始终是同一份数据；但 **`workspace-gateway` 是 4 副本多活**，每个副本各自统计流量与活跃连接。如果只抓单个 NodePort，kube-proxy 会在 4 个 Pod 之间轮询转发，导致：
+
+- `workspace_gateway_requests_total` 等 Counter 在 4 组完全不同的计数器之间跳变，`rate()` 失真甚至出现虚假重置；
+- `workspace_gateway_active_connections` 每次只看到其中 1 个副本（约 1/4），且剧烈抖动。
+
+使用 [prometheus-agent-deploy.yaml](./prometheus-agent-deploy.yaml) 在 `agent-deploy-system` 命名空间部署一个**轻量无本地存储的 Prometheus Agent**（约 128Mi~512Mi 内存），会**同时**按 `role: endpoints` 分别抓取 `workspace-operator`（主备双副本）和 `workspace-gateway`（4 副本），再通过 `remote_write` 推送到集群外那台 Prometheus——不再需要 `metrics-external-service.yaml`（NodePort/SLB）和节点安全组放行。
+
+### D1. 在外部 Prometheus 开启 Remote Write 接收
+
+在外部 Prometheus 进程的启动参数中加上：
+
+```bash
+--web.enable-remote-write-receiver
+```
+
+然后重启或重载外部 Prometheus，并确认集群内节点 / Pod 能连通外部 Prometheus 的 `9090`（或实际端口，如安全组放行 `TCP 9090`）。
+
+### D2. 修改配置并部署 Agent
+
+编辑 [prometheus-agent-deploy.yaml](./prometheus-agent-deploy.yaml) 中的 ConfigMap `workspace-metrics-agent-config`：
+
+1. 将 `global.external_labels.cluster` 改为本集群唯一标识（如 `prod` / `prod1`，需与 Grafana 看板顶部的「集群」变量一致）；
+2. 将 `remote_write[0].url` 改为你的外部 Prometheus 地址：`http://<外部Prometheus地址>:9090/api/v1/write`（如配了 TLS / BasicAuth / Bearer Token 可取消注释对应字段）；
+3. 若使用内网/离线镜像仓库，把 Deployment 里的 `prom/prometheus:v3.5.3` 替换为内网镜像地址；
+4. **若此前曾用 NodePort 抓取 `workspace-operator`**：请从外部 `prometheus.yml` 中删掉旧的 `workspace-operator` `static_configs` job 并 reload，同时删除旧的 `agent-deploy-controller-manager-metrics-external` Service，避免重复采集。
+
+应用清单并检查 Pod 就绪：
+
+```bash
+kubectl apply -f prometheus-agent-deploy.yaml
+kubectl -n agent-deploy-system get pods -l app.kubernetes.io/name=workspace-metrics-agent
+kubectl -n agent-deploy-system logs -l app.kubernetes.io/name=workspace-metrics-agent --tail=50
+```
+
+> 后续每次修改 `workspace-metrics-agent-config` ConfigMap 后，执行重启使配置生效：
+> `kubectl -n agent-deploy-system rollout restart deploy/workspace-metrics-agent`
+
+### D3. 验证推送成功并查看 Grafana 面板
+
+在外部 Prometheus 查询框运行以下 PromQL（应返回 4 个 Pod 的序列）：
+
+```promql
+# 确认 4 个 workspace-gateway 副本均在线
+count by (cluster) (up{job="workspace-gateway"} == 1)
+
+# 确认网关路由缓存已同步就绪（全部为 1）
+min by (cluster) (workspace_gateway_cache_synced)
+
+# 汇总 4 个副本当前活跃连接数
+sum by (cluster) (workspace_gateway_active_connections)
+```
+
+在 Grafana 打开专属看板 `../grafana/dashboards/workspace-gateway.json`（`uid: workspace-gateway`，支持按 `$cluster` 与 `$pod` 区分 4 个网关副本），也可在 `workspace-operator.json` 最底部展开 **「统一网关 workspace-gateway」** 折叠行查看集群汇总视图。
+
+
 ## 验证接入成功
 
 ### 1. Prometheus UI
@@ -317,9 +376,11 @@ count_over_time(workspace_total_instances[1m]) > 2
 
 ### 3. 导入看板
 
-Grafana → Dashboards → New → Import → 上传
-`../grafana/dashboards/workspace-operator.json`，数据源选刚接入的 Prometheus。
-看板 uid 固定为 `workspace-operator`，重复导入会覆盖（不会产生副本）。
+Grafana → Dashboards → New → Import → 依次上传：
+- `../grafana/dashboards/workspace-operator.json`（`uid` 固定为 `workspace-operator`）
+- `../grafana/dashboards/workspace-gateway.json`（`uid` 固定为 `workspace-gateway`，按 4 个网关 Pod 拆分观测）
+
+数据源选刚接入的 Prometheus，重复导入会覆盖（不会产生副本）。
 
 #### 导入后仍然是空的？按这三项检查
 

@@ -1,0 +1,242 @@
+# 集群内轻量 Prometheus Agent（统一推送 workspace-operator + workspace-gateway）。
+#
+# 为什么统一走集群内 Prometheus Agent，而不再暴露 NodePort？
+#   1. workspace-gateway 是 4 副本多活，单 NodePort 会被 kube-proxy 轮询打到不同 Pod，
+#      导致 Counter 跳变、rate() 失真；Agent 按 Pod 分别抓取后再 remote_write 推送。
+#   2. workspace-operator 同时顺带按 Pod 抓取主备两个副本，外部无需再配 NodePort/SLB
+#      与节点安全组放行，也不会暴露未鉴权的 /metrics 到集群外。
+#
+# ⚠️ 若外部 Prometheus 之前已配置 NodePort/SLB 抓取 workspace-operator，请务必从外部
+#    prometheus.yml 中移除对应 static_configs job，否则同一集群会收到重复样本。
+#
+# 使用前只需改两处（见下方 ConfigMap）：
+#   1. global.external_labels.cluster：每套集群唯一（如 prod / prod1），与 Grafana 看板变量对应；
+#   2. remote_write[0].url：改成你的外部 Prometheus 地址（外部需开启 --web.enable-remote-write-receiver）。
+#
+# 部署与更新配置：
+#   kubectl apply -f deploy/prometheus/prometheus-agent-deploy.yaml
+#   # 修改 ConfigMap 后重启生效：
+#   kubectl -n agent-deploy-system rollout restart deploy/workspace-metrics-agent
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: workspace-metrics-agent
+  namespace: agent-deploy-system
+  labels:
+    app.kubernetes.io/name: workspace-metrics-agent
+    app.kubernetes.io/component: monitoring
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: workspace-metrics-agent
+  namespace: agent-deploy-system
+  labels:
+    app.kubernetes.io/name: workspace-metrics-agent
+    app.kubernetes.io/component: monitoring
+rules:
+  - apiGroups: [""]
+    resources: ["services", "endpoints", "pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: workspace-metrics-agent
+  namespace: agent-deploy-system
+  labels:
+    app.kubernetes.io/name: workspace-metrics-agent
+    app.kubernetes.io/component: monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: workspace-metrics-agent
+subjects:
+  - kind: ServiceAccount
+    name: workspace-metrics-agent
+    namespace: agent-deploy-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: workspace-metrics-agent-config
+  namespace: agent-deploy-system
+  labels:
+    app.kubernetes.io/name: workspace-metrics-agent
+    app.kubernetes.io/component: monitoring
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      scrape_timeout: 5s
+      external_labels:
+        # ⚠️ 每套集群必须改成唯一值（例如 prod / prod1），否则多集群数据会互相覆盖，
+        #    该标签直接对应 Grafana 看板顶部的「集群 ($cluster)」筛选变量。
+        cluster: prod
+        env: prod
+
+    scrape_configs:
+      # 统一入口网关 workspace-gateway（4 副本按 Endpoints 分别抓取）
+      - job_name: workspace-gateway
+        scheme: http
+        scrape_interval: 15s
+        scrape_timeout: 5s
+        kubernetes_sd_configs:
+          - role: endpoints
+            namespaces:
+              names:
+                - agent-deploy-system
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_service_name]
+            regex: workspace-gateway
+            action: keep
+          # 只抓 metrics(9090)；http(8080) 是数据面端口，没有 /metrics。
+          - source_labels: [__meta_kubernetes_endpoint_port_name]
+            regex: metrics
+            action: keep
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: instance
+          - target_label: job
+            replacement: workspace-gateway
+
+      # Workspace Operator（主备双副本按 Endpoints 分别抓取）
+      # ⚠️ 若外部 Prometheus 仍保留了旧的 NodePort/SLB static_configs 抓取，请删除旧配置，
+      #    避免同一集群被“推 + 拉”两次导致 duplicate sample / rate() 翻倍。
+      - job_name: workspace-operator
+        scheme: http
+        scrape_interval: 30s
+        scrape_timeout: 10s
+        kubernetes_sd_configs:
+          - role: endpoints
+            namespaces:
+              names:
+                - agent-deploy-system
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_service_name]
+            regex: agent-deploy-controller-manager-metrics-service
+            action: keep
+          - source_labels: [__meta_kubernetes_endpoint_port_name]
+            regex: http
+            action: keep
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: instance
+          - target_label: job
+            replacement: workspace-operator
+
+    remote_write:
+      # ⚠️ 改成外部 Prometheus 的 Remote Write 接收地址
+      # （外部 Prometheus 需带启动参数 --web.enable-remote-write-receiver）
+      - url: http://<外部Prometheus地址>:9090/api/v1/write
+        remote_timeout: 15s
+        # 若外部 Prometheus 配了鉴权或 HTTPS，按需取消注释：
+        # basic_auth:
+        #   username: prometheus
+        #   password: <密码>
+        # authorization:
+        #   type: Bearer
+        #   credentials: <Token>
+        # tls_config:
+        #   insecure_skip_verify: true
+        queue_config:
+          capacity: 5000
+          max_shards: 5
+          min_shards: 1
+          max_samples_per_send: 1000
+          batch_send_deadline: 5s
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: workspace-metrics-agent
+  namespace: agent-deploy-system
+  labels:
+    app.kubernetes.io/name: workspace-metrics-agent
+    app.kubernetes.io/component: monitoring
+spec:
+  replicas: 1
+  # Recreate 避免滚动升级新旧两副本同时 remote_write 产生短暂重复样本。
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: workspace-metrics-agent
+  template:
+    metadata:
+      labels:
+        # ⚠️ 禁止添加 app.kubernetes.io/managed-by=workspace-operator 或
+        #    workspace.bocom.io/egress-version 标签，以免被工作空间隔离策略拦截。
+        app.kubernetes.io/name: workspace-metrics-agent
+        app.kubernetes.io/component: monitoring
+    spec:
+      serviceAccountName: workspace-metrics-agent
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: prometheus-agent
+          # 离线/私有镜像仓库请替换为内网地址；Prometheus v3.x 直接使用 --agent 标志。
+          # 若回退到 Prometheus v2.x，请把下方 --agent 改回 --enable-feature=agent。
+          image: prom/prometheus:v3.5.3
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --agent
+            - --storage.agent.path=/prometheus
+            - --storage.agent.wal-compression
+            - --web.listen-address=:9090
+          ports:
+            - name: http
+              containerPort: 9090
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+              readOnly: true
+            - name: agent-wal
+              mountPath: /prometheus
+      volumes:
+        - name: config
+          configMap:
+            name: workspace-metrics-agent-config
+        - name: agent-wal
+          emptyDir:
+            sizeLimit: 512Mi
