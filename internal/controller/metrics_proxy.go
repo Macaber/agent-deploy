@@ -89,6 +89,13 @@ type cachedLeader struct {
 	podIPFetchedAt time.Time
 }
 
+type leaderLookupCall struct {
+	done  chan struct{}
+	force bool
+	ep    leaderEndpoint
+	err   error
+}
+
 // LeaderMetricsProxy is a controller-runtime metrics server filter that ensures
 // Service-level /metrics scrapes always return the active leader's metrics even
 // when a load balancer or kube-proxy routes the request to a standby replica.
@@ -107,12 +114,17 @@ type LeaderMetricsProxy struct {
 	cacheMu sync.Mutex
 	cached  cachedLeader
 
+	lookupMu   sync.Mutex
+	lookupCall *leaderLookupCall
+
 	now                 func() time.Time
 	targetAddressForPod func(podName, podIP string) string
 }
 
 // NewLeaderMetricsProxy creates a LeaderMetricsProxy with defaults applied.
 func NewLeaderMetricsProxy(cfg LeaderMetricsProxyConfig) *LeaderMetricsProxy {
+	registerWorkspaceMetrics()
+
 	if cfg.MetricsPort == "" {
 		cfg.MetricsPort = defaultMetricsPort
 	}
@@ -281,7 +293,16 @@ func (p *LeaderMetricsProxy) isDirectPodRequest(hostHeader string) bool {
 }
 
 func (p *LeaderMetricsProxy) proxyToLeader(w http.ResponseWriter, r *http.Request, next http.Handler, log logr.Logger) {
+	registerWorkspaceMetrics()
+	start := time.Now()
+	result := proxyResultError
+	defer func() {
+		workspaceMetricsProxyRequestsTotal.WithLabelValues(result).Inc()
+		workspaceMetricsProxyDuration.Observe(time.Since(start).Seconds())
+	}()
+
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		result = proxyResultMethodNotAllowed
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -293,6 +314,7 @@ func (p *LeaderMetricsProxy) proxyToLeader(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if target.isSelf {
+		result = proxyResultSelf
 		w.Header().Set(metricsHeaderRole, metricsRoleLeader)
 		next.ServeHTTP(w, r)
 		return
@@ -300,6 +322,7 @@ func (p *LeaderMetricsProxy) proxyToLeader(w http.ResponseWriter, r *http.Reques
 
 	err = p.doUpstreamRequest(w, r, target)
 	if err == nil {
+		result = proxyResultOK
 		return
 	}
 
@@ -307,6 +330,7 @@ func (p *LeaderMetricsProxy) proxyToLeader(w http.ResponseWriter, r *http.Reques
 	refreshed, refreshErr := p.resolveLeader(r.Context(), true)
 	if refreshErr == nil {
 		if refreshed.isSelf {
+			result = proxyResultSelf
 			w.Header().Set(metricsHeaderRole, metricsRoleLeader)
 			next.ServeHTTP(w, r)
 			return
@@ -315,6 +339,7 @@ func (p *LeaderMetricsProxy) proxyToLeader(w http.ResponseWriter, r *http.Reques
 			target = refreshed
 			err = p.doUpstreamRequest(w, r, target)
 			if err == nil {
+				result = proxyResultOK
 				return
 			}
 		}
@@ -335,6 +360,47 @@ func (p *LeaderMetricsProxy) resolveLeader(ctx context.Context, forceRefresh boo
 		return leaderEndpoint{podName: cached.podName, podIP: cached.podIP}, nil
 	}
 	p.cacheMu.Unlock()
+
+	p.lookupMu.Lock()
+	call := p.lookupCall
+	if call != nil && (!forceRefresh || call.force) {
+		p.lookupMu.Unlock()
+		select {
+		case <-call.done:
+			return call.ep, call.err
+		case <-ctx.Done():
+			return leaderEndpoint{}, ctx.Err()
+		}
+	}
+
+	call = &leaderLookupCall{
+		done:  make(chan struct{}),
+		force: forceRefresh,
+	}
+	p.lookupCall = call
+	p.lookupMu.Unlock()
+
+	go func() {
+		lookupBase := context.WithoutCancel(ctx)
+		call.ep, call.err = p.doResolveLeader(lookupBase, forceRefresh)
+		p.lookupMu.Lock()
+		if p.lookupCall == call {
+			p.lookupCall = nil
+		}
+		p.lookupMu.Unlock()
+		close(call.done)
+	}()
+
+	select {
+	case <-call.done:
+		return call.ep, call.err
+	case <-ctx.Done():
+		return leaderEndpoint{}, ctx.Err()
+	}
+}
+
+func (p *LeaderMetricsProxy) doResolveLeader(ctx context.Context, forceRefresh bool) (leaderEndpoint, error) {
+	now := p.now()
 
 	p.bindMu.RLock()
 	reader := p.reader
@@ -368,7 +434,7 @@ func (p *LeaderMetricsProxy) resolveLeader(ctx context.Context, forceRefresh boo
 	}
 
 	p.cacheMu.Lock()
-	cached = p.cached
+	cached := p.cached
 	if !forceRefresh &&
 		cached.podName == podName &&
 		cached.podIP != "" &&

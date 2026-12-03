@@ -18,6 +18,7 @@ package controller
 
 import (
 	"compress/gzip"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -25,11 +26,13 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,6 +40,7 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
@@ -586,5 +590,107 @@ func TestParseLeaderPodName(t *testing.T) {
 		if got := parseLeaderPodName(tc.input); got != tc.want {
 			t.Errorf("parseLeaderPodName(%q) = %q, want %q", tc.input, got, tc.want)
 		}
+	}
+}
+
+func TestLeaderMetricsProxy_SingleflightAndProxyMetrics(t *testing.T) {
+	registerWorkspaceMetrics()
+	var leaseReads atomic.Int32
+	gate := make(chan struct{})
+
+	scheme := newProxyTestScheme(t)
+	baseClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		newLeaderLeaseAndPod(testLeaderPodName, "10.0.0.1")...,
+	).Build()
+	cl := interceptor.NewClient(baseClient, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, isLease := obj.(*coordinationv1.Lease); isLease {
+				leaseReads.Add(1)
+				<-gate
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	leaderSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, testLeaderMetricBody)
+	}))
+	defer leaderSrv.Close()
+
+	elected := make(chan struct{})
+	proxy := NewLeaderMetricsProxy(LeaderMetricsProxyConfig{
+		LeaseName:      testProxyLeaseName,
+		LeaseNamespace: testProxyNamespace,
+		SelfHostname:   testStandbyPodName,
+		LocalIPs:       []netip.Addr{netip.MustParseAddr(testStandbyPodIP)},
+	})
+	proxy.targetAddressForPod = func(_, _ string) string {
+		return leaderSrv.Listener.Addr().String()
+	}
+	proxy.Bind(elected, cl)
+
+	h := newTestProxyHandler(t, proxy, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, testLocalMetricsBody)
+	}))
+
+	beforeOK := testutil.ToFloat64(workspaceMetricsProxyRequestsTotal.WithLabelValues(proxyResultOK))
+	beforeErr := testutil.ToFloat64(workspaceMetricsProxyRequestsTotal.WithLabelValues(proxyResultError))
+	beforeMethod := testutil.ToFloat64(workspaceMetricsProxyRequestsTotal.WithLabelValues(proxyResultMethodNotAllowed))
+
+	const callers = 8
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for range callers {
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://10.0.0.11:30080/metrics", nil))
+			if rec.Code != http.StatusOK {
+				t.Errorf("expected 200, got %d", rec.Code)
+			}
+		}()
+	}
+
+	// Wait until the single in-flight Lease lookup is reached, then release it.
+	deadline := time.Now().Add(2 * time.Second)
+	for leaseReads.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(gate)
+	wg.Wait()
+
+	if got := leaseReads.Load(); got != 1 {
+		t.Fatalf("expected concurrent resolveLeader calls to coalesce into 1 Lease lookup, got %d", got)
+	}
+	if got := testutil.ToFloat64(workspaceMetricsProxyRequestsTotal.WithLabelValues(proxyResultOK)); got != beforeOK+callers {
+		t.Errorf("expected proxy ok counter %v, got %v", beforeOK+callers, got)
+	}
+
+	// Non-GET/HEAD should increment method_not_allowed.
+	recMethod := httptest.NewRecorder()
+	h.ServeHTTP(recMethod, httptest.NewRequest(http.MethodPost, "http://10.0.0.11:30080/metrics", nil))
+	if recMethod.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405, got %d", recMethod.Code)
+	}
+	if got := testutil.ToFloat64(workspaceMetricsProxyRequestsTotal.WithLabelValues(proxyResultMethodNotAllowed)); got != beforeMethod+1 {
+		t.Errorf("expected proxy method_not_allowed counter %v, got %v", beforeMethod+1, got)
+	}
+
+	// Proxy error increments error counter.
+	errProxy := NewLeaderMetricsProxy(LeaderMetricsProxyConfig{
+		LeaseName:      testProxyLeaseName,
+		LeaseNamespace: testProxyNamespace,
+		SelfHostname:   testStandbyPodName,
+		LocalIPs:       []netip.Addr{netip.MustParseAddr(testStandbyPodIP)},
+	})
+	errProxy.Bind(elected, nil)
+	errHandler := newTestProxyHandler(t, errProxy, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	recErr := httptest.NewRecorder()
+	errHandler.ServeHTTP(recErr, httptest.NewRequest(http.MethodGet, "http://10.0.0.11:30080/metrics", nil))
+	if recErr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d", recErr.Code)
+	}
+	if got := testutil.ToFloat64(workspaceMetricsProxyRequestsTotal.WithLabelValues(proxyResultError)); got != beforeErr+1 {
+		t.Errorf("expected proxy error counter %v, got %v", beforeErr+1, got)
 	}
 }

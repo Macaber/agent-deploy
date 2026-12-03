@@ -17,14 +17,18 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"maps"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -72,12 +76,14 @@ func main() {
 	var webhookCertPath, webhookCertName, webhookCertKey string
 	var enableLeaderElection bool
 	var probeAddr string
+	var pprofAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
+	flag.StringVar(&pprofAddr, "pprof-bind-address", "", "The address the pprof debug endpoint binds to (disabled when empty).")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
@@ -107,6 +113,9 @@ func main() {
 	flag.DurationVar(&activeInstancesSyncInterval, "active-instances-sync-interval", 0,
 		"How often to rebuild the workspace_active_instances gauge from a cluster-wide Workspace list; "+
 			"0 uses the built-in default of 15m.")
+	var reconcileTimeout time.Duration
+	flag.DurationVar(&reconcileTimeout, "reconcile-timeout", 2*time.Minute,
+		"Maximum duration for a single Workspace reconciliation before its context is cancelled (0 disables).")
 	var netpolAllowedNamespaces string
 	flag.StringVar(&netpolAllowedNamespaces, "netpol-allowed-namespaces", os.Getenv("NETPOL_ALLOWED_NAMESPACES"),
 		"Controller-wide NetworkPolicy egress exceptions applied to EVERY Workspace, as a JSON array of "+
@@ -122,12 +131,14 @@ func main() {
 		"Comma-separated namespaces the ingress switch applies to. Empty means every namespace. "+
 			"Workspaces annotated with ai.example.com/unified-gateway=true are always skipped.")
 	opts := zap.Options{
-		Development: true,
+		Development: false,
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	controller.RegisterClientGoMetrics()
+	controller.SetCacheSynced(false)
 
 	globalAllowedNamespaces, err := parseNamespaceRuleJSON(netpolAllowedNamespaces)
 	if err != nil {
@@ -236,6 +247,7 @@ func main() {
 		Metrics:                 metricsServerOptions,
 		WebhookServer:           webhookServer,
 		HealthProbeBindAddress:  probeAddr,
+		PprofBindAddress:        pprofAddr,
 		Cache:                   newCacheOptions(),
 		Client:                  newClientOptions(),
 		LeaderElection:          enableLeaderElection,
@@ -271,6 +283,7 @@ func main() {
 		MaxConcurrentReconciles:     maxConcurrentReconciles,
 		DefaultRunAsUser:            defaultRunAsUser,
 		ActiveInstancesSyncInterval: activeInstancesSyncInterval,
+		ReconciliationTimeout:       reconcileTimeout,
 		DisablePerWorkspaceIngress:  disablePerWorkspaceIngress,
 		UnifiedGatewayNamespaces:    unifiedGatewayNS,
 	}).SetupWithManager(mgr); err != nil {
@@ -279,12 +292,25 @@ func main() {
 	}
 	// +kubebuilder:scaffold:builder
 
+	cacheSynced := &atomic.Bool{}
+	if err := mgr.Add(&cacheSyncNotifier{
+		cache:  mgr.GetCache(),
+		synced: cacheSynced,
+	}); err != nil {
+		setupLog.Error(err, "Failed to register cache sync notifier")
+		os.Exit(1)
+	}
+
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up health check")
 		os.Exit(1)
 	}
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up ready check")
+		os.Exit(1)
+	}
+	if err := mgr.AddReadyzCheck("cache-sync", newCacheSyncCheck(cacheSynced)); err != nil {
+		setupLog.Error(err, "Failed to set up cache-sync ready check")
 		os.Exit(1)
 	}
 
@@ -430,4 +456,30 @@ func stripDeploymentForCache(obj any) (any, error) {
 		d.Spec.Template.Spec = corev1.PodSpec{SecurityContext: d.Spec.Template.Spec.SecurityContext}
 	}
 	return obj, nil
+}
+
+type cacheSyncNotifier struct {
+	cache  cache.Cache
+	synced *atomic.Bool
+}
+
+func (n *cacheSyncNotifier) NeedLeaderElection() bool {
+	return false
+}
+
+func (n *cacheSyncNotifier) Start(ctx context.Context) error {
+	if n.cache.WaitForCacheSync(ctx) {
+		n.synced.Store(true)
+		controller.SetCacheSynced(true)
+	}
+	return nil
+}
+
+func newCacheSyncCheck(synced *atomic.Bool) healthz.Checker {
+	return func(_ *http.Request) error {
+		if !synced.Load() {
+			return errors.New("informer cache not synced yet")
+		}
+		return nil
+	}
 }

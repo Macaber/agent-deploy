@@ -1,0 +1,205 @@
+# Workspace Operator 生产告警规则（Prometheus Operator / 原生 Prometheus 通用）。
+#
+# 用法（Prometheus Operator）：
+#   kubectl apply -n <Prometheus 所在命名空间> -f alert-rules.yaml
+#   （注意调整 metadata.labels 命中 Prometheus CR 的 ruleSelector，例如 release: prometheus）
+# 用法（原生 Prometheus）：
+#   将 spec.groups 下的内容复制到 prometheus.yml 的 rule_files 所指文件中并 reload。
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: workspace-operator-alerts
+  namespace: monitoring
+  labels:
+    release: prometheus
+spec:
+  groups:
+    - name: workspace-operator.availability
+      rules:
+        - alert: WorkspaceOperatorTargetDown
+          expr: up{job="workspace-operator"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Workspace Operator target {{ $labels.instance }} down (cluster={{ $labels.cluster }})"
+            description: "Prometheus cannot scrape workspace-operator target {{ $labels.instance }} for more than 2 minutes."
+
+        - alert: WorkspaceOperatorNoLeader
+          expr: max by (cluster) (leader_election_master_status{name="fcd9fd4d.example.com"}) == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Workspace Operator has no active leader (cluster={{ $labels.cluster }})"
+            description: "All replicas report leader_election_master_status=0 for >1m; workspace reconciliation is stalled."
+
+        - alert: WorkspaceOperatorFrequentLeaderFailover
+          expr: sum by (cluster) (changes(leader_election_master_status{name="fcd9fd4d.example.com"}[15m])) > 2
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Workspace Operator frequent leader failover (cluster={{ $labels.cluster }})"
+            description: "Leader election status changed {{ $value }} times in 15m; check APIServer latency or pod restarts."
+
+        - alert: WorkspaceOperatorCacheNotSynced
+          expr: min by (cluster) (workspace_cache_synced) == 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Workspace Operator informer cache not synced (cluster={{ $labels.cluster }})"
+            description: "At least one workspace-operator replica has workspace_cache_synced=0 for >5m."
+
+        - alert: WorkspaceOperatorMetricsProxyErrors
+          expr: sum by (cluster) (rate(workspace_metrics_proxy_requests_total{result="error"}[5m])) > 0
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Standby metrics proxy returning 503 (cluster={{ $labels.cluster }})"
+            description: "Standby replica failed to proxy /metrics to the active leader Pod."
+
+    - name: workspace-operator.resources
+      rules:
+        - alert: WorkspaceOperatorHighMemoryUsage
+          expr: max by (cluster, pod) (process_resident_memory_bytes{job="workspace-operator"}) > 3650722201
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Workspace Operator RSS > 85% of 4Gi limit (cluster={{ $labels.cluster }}, pod={{ $labels.pod }})"
+            description: "RSS memory is {{ $value | humanize1024 }}B (limit 4GiB, GOMEMLIMIT 3200MiB). Inspect informer cache or heap profile."
+
+        - alert: WorkspaceOperatorCriticalMemoryUsage
+          expr: max by (cluster, pod) (process_resident_memory_bytes{job="workspace-operator"}) > 3972844748
+          for: 3m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Workspace Operator RSS > 92.5% of 4Gi limit (cluster={{ $labels.cluster }}, pod={{ $labels.pod }})"
+            description: "RSS memory is {{ $value | humanize1024 }}B; container is close to OOMKill."
+
+        - alert: WorkspaceOperatorHighGoroutines
+          expr: max by (cluster, pod) (go_goroutines{job="workspace-operator"}) > 2000
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Workspace Operator goroutine count high (cluster={{ $labels.cluster }}, pod={{ $labels.pod }})"
+            description: "Goroutine count is {{ $value }}; check for blocked reconciles or leaked watches."
+
+    - name: workspace-operator.reconcile
+      rules:
+        - alert: WorkspaceOperatorReconcilePanic
+          expr: sum by (cluster) (increase(controller_runtime_reconcile_panics_total{controller="workspace"}[5m])) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Workspace Operator reconcile panic detected (cluster={{ $labels.cluster }})"
+            description: "Observed {{ $value }} reconcile panic(s) in the last 5m."
+
+        - alert: WorkspaceOperatorReconcileTimeouts
+          expr: sum by (cluster) (increase(controller_runtime_reconcile_timeouts_total{controller="workspace"}[5m])) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Workspace Operator reconcile timeouts (cluster={{ $labels.cluster }})"
+            description: "Observed {{ $value }} reconcile timeout(s) in the last 5m."
+
+        - alert: WorkspaceOperatorReconcileErrorRate
+          expr: sum by (cluster) (rate(controller_runtime_reconcile_errors_total{controller="workspace"}[5m])) > 0.1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Workspace Operator reconcile error rate elevated (cluster={{ $labels.cluster }})"
+            description: "Reconcile error rate is {{ $value | printf \"%.2f\" }}/s over 5m; check workspace_reconcile_errors_total by stage."
+
+        - alert: WorkspaceOperatorQueueLatencyHigh
+          expr: histogram_quantile(0.95, sum by (le, cluster) (rate(workqueue_queue_duration_seconds_bucket{name="workspace"}[5m]))) > 2
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Workspace workqueue P95 wait > 2s (cluster={{ $labels.cluster }})"
+            description: "Queue wait latency P95 is {{ $value | printf \"%.2f\" }}s; workers may be saturated or APIServer throttled."
+
+        - alert: WorkspaceOperatorWorkerPoolSaturated
+          expr: |
+            max by (cluster) (controller_runtime_active_workers{controller="workspace"})
+              >= 0.9 * clamp_min(max by (cluster) (controller_runtime_max_concurrent_reconciles{controller="workspace"}), 1)
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Workspace worker pool >= 90% saturated (cluster={{ $labels.cluster }})"
+            description: "Active workers are pinned near --max-concurrent-reconciles; evaluate increasing concurrency or checking slow stages."
+
+        - alert: WorkspaceOperatorAPIServerErrors
+          expr: sum by (cluster, code) (rate(rest_client_requests_total{job="workspace-operator", code=~"429|5.."}[5m])) > 0.5
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Workspace Operator APIServer {{ $labels.code }} errors (cluster={{ $labels.cluster }})"
+            description: "Client requests to Kubernetes APIServer returned {{ $labels.code }} at {{ $value | printf \"%.2f\" }}/s."
+
+        - alert: WorkspaceOperatorRateLimiterThrottled
+          expr: histogram_quantile(0.95, sum by (le, cluster) (rate(rest_client_rate_limiter_duration_seconds_bucket{job="workspace-operator"}[5m]))) > 0.5
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Workspace Operator client-side QPS rate limiter delaying requests (cluster={{ $labels.cluster }})"
+            description: "P95 client rate-limiter wait is {{ $value | printf \"%.2f\" }}s; consider tuning --kube-api-qps/--kube-api-burst."
+
+        - alert: WorkspaceOperatorEgressProxyCheckFailing
+          expr: sum by (cluster) (rate(workspace_egress_proxy_check_errors_total[5m])) > 0.1
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Egress proxy readiness/revision check failing (cluster={{ $labels.cluster }})"
+            description: "requireLoadedProxy is failing at {{ $value | printf \"%.2f\" }}/s, blocking allowlist Workspace wakeups."
+
+    - name: workspace-operator.capacity
+      rules:
+        - alert: WorkspaceStuckStarting
+          expr: max by (cluster) (workspace_stuck_starting_instances{threshold="5m"}) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Workspaces stuck in Pending/Starting > 5m (cluster={{ $labels.cluster }})"
+            description: "{{ $value }} Workspace(s) have stayed in Pending/Starting for over 5 minutes."
+
+        - alert: WorkspaceRunningCapacityHigh
+          expr: max by (cluster) (workspace_running_instances) > 4500
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Running Workspaces exceeded 4500 (cluster={{ $labels.cluster }})"
+            description: "Currently {{ $value }} Workspaces are Running in cluster {{ $labels.cluster }}."
+
+        - alert: WorkspaceRunningRatioHigh
+          expr: max by (cluster) (workspace_running_instances) / clamp_min(max by (cluster) (workspace_total_instances), 1) > 0.9
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Running Workspace ratio > 90% (cluster={{ $labels.cluster }})"
+            description: "Running ratio is {{ $value | printf \"%.1f\" }}; consider expanding capacity or lowering idleTimeout."
+
+        - alert: WorkspaceMetricsSyncStale
+          expr: (time() - max by (cluster) (workspace_metrics_sync_last_success_timestamp_seconds)) > 2100
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Workspace metrics periodic sync stale > 35m (cluster={{ $labels.cluster }})"
+            description: "Last successful syncActiveInstances was {{ $value | printf \"%.0f\" }}s ago (expected every 15m)."

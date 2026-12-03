@@ -85,6 +85,7 @@ spec:
           - --health-probe-bind-address=:8081
           - --disable-per-workspace-ingress=true
           - --unified-gateway-namespaces=bocomwork
+          - --zap-devel=false
         image: controller:latest
         name: manager
         ports:

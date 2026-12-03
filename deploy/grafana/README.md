@@ -65,28 +65,48 @@ Prometheus 侧只需一条最简抓取规则，不需要 `bearer_token_file`，�
 | 指标 | 类型 | 含义 |
 | --- | --- | --- |
 | `workspace_reconcile_duration_seconds` | Histogram | 单次 Workspace 调谐耗时（含 PVC / Deployment / Service / Ingress / NetworkPolicy 全流程与状态回写）。NotFound 的删除事件不计入 |
-| `workspace_active_instances` | Gauge（`phase` 标签） | 按 `status.phase` 统计的在线实例数，phase 取值：Pending / Starting / Running / Sleeping / Stopped / Unknown（`Failed` 永不赋值，故不发布该序列） |
+| `workspace_reconcile_by_path_duration_seconds` | Histogram（`path`） | 按执行路径拆分的调谐耗时（`idle_short_circuit` / `steady` / `full` / `delete`），避免大量休眠短路稀释慢路径 P95/P99 |
+| `workspace_reconcile_stage_duration_seconds` | Histogram（`stage`） | 子阶段耗时分布（`pvc` / `deployment` / `service` / `ingress` / `netpol` / `status`） |
+| `workspace_reconcile_errors_total` | Counter（`stage`） | 按阶段归因的调谐错误数（`fetch` / `finalizer` / `init_status` / `oa_label` / `short_circuit` / `pvc` / `deployment` / `service` / `ingress` / `netpol` / `status`） |
+| `workspace_reconcile_fastpath_total` | Counter（`kind`） | 规模优化快路径命中与跳过次数（`idle_short_circuit` / `spec_hash_hit` / `spec_hash_miss` / `unified_gateway_skip` / `legacy_ingress`） |
+| `workspace_startup_duration_seconds` | Histogram | Workspace 从 `Pending`/`Starting` 转换到 `Running` 的端到端启动耗时 |
+| `workspace_stuck_starting_instances` | Gauge（`threshold`） | 停留在 `Pending`/`Starting` 超过阈值（`2m` / `5m`）的卡死实例数 |
+| `workspace_active_instances` | Gauge（`phase`） | 按 `status.phase` 统计的在线实例数，phase 取值：Pending / Starting / Running / Sleeping / Stopped / Unknown（`Failed` 永不赋值，故不发布该序列） |
+| `workspace_instances_by_namespace` | Gauge（`namespace`, `phase`） | 按命名空间与 Phase 统计的实例数，可直接在看板按 `$namespace`（如 `bocomwork`）对齐门户口径 |
+| `workspace_runasuser_instances` | Gauge（`mode`） | 15 分钟同步统计的非 Root 迁移分布（`root` / `nonroot` / `unknown`） |
+| `workspace_ingress_mode_instances` | Gauge（`mode`） | 15 分钟同步统计的入口网关模式分布（`unified_gateway` / `legacy`） |
+| `workspace_egress_broadcast_enqueued_total` | Counter（`source`） | 共享 Egress ConfigMap / NetworkPolicy Watch 广播触发的入队次数（`configmap` / `netpol`） |
+| `workspace_egress_proxy_check_errors_total` | Counter | `requireLoadedProxy` 校验代理版本/就绪失败次数 |
+| `workspace_metrics_sync_last_success_timestamp_seconds` | Gauge | 最近一次 15m 周期全量指标同步成功的 Unix 时间戳（秒） |
+| `workspace_metrics_sync_duration_seconds` | Histogram | 15m 周期全量指标同步耗时 |
+| `workspace_metrics_sync_errors_total` | Counter | 15m 周期全量指标同步失败次数 |
+| `workspace_cache_synced` | Gauge | Informer 缓存是否已完成首次同步（`1` = 已就绪，`0` = 同步中；同时关联 `/readyz` 的 `cache-sync` 检查） |
+| `workspace_metrics_proxy_requests_total` / `workspace_metrics_proxy_duration_seconds` | Counter / Histogram | Standby → Leader `/metrics` 透明代理的请求结果（`ok` / `error` / `self` / `method_not_allowed`）与耗时 |
 | `workspace_total_instances` | Gauge | **工作空间总数**（所有 Phase 之和）。恒等于 `sum(workspace_active_instances)`，免去聚合与 `phase` 选择器拼写错误 |
 | `workspace_running_instances` | Gauge | **当前处于 Running 的个数**。恒等于 `workspace_active_instances{phase="Running"}` |
 | `workspace_running_peak_instances` | Gauge | **同时 Running 的峰值**（高水位，单调递增）。记录每一次相位变化的真实峰值，而不是抓取采样点，因此不会漏掉两个采样点之间的短峰；**进程重启或主备切换后归零**，跨窗口历史峰值请改用 `max_over_time(workspace_running_instances[$__range])` |
 | `workspace_running_peak_timestamp_seconds` | Gauge | 当前峰值**第一次出现**的 Unix 时间戳（**单位：秒**，符合 Prometheus 约定）。`max_over_time()` 只给数值不给时间，需要"什么时候达到峰值"时用这个序列。**在 Grafana 里用 `dateTimeAsIso` 单位时必须 `×1000`**——该单位按毫秒解析，直接写会显示成 1970 年 |
 
-> 后四个无标签 Gauge 与 `workspace_active_instances` 走**完全相同的代码路径**
+> 后四个无标签 Gauge 与 `workspace_active_instances`、`workspace_instances_by_namespace` 走**完全相同的代码路径**
 > （`workspacePhaseTracker`）更新，因此两者永不漂移；同时它们也不受
 > `--active-instances-sync-interval` 全量 resync 影响——resync 只校正当前值，
 > **不会**把已经观测到的峰值抹掉。
 
-辅助使用 controller-runtime 内置指标。注意这些指标的**实际名称与标签并不统一**，
+同时，`internal/controller/client_metrics.go` 补充注册了 client-go 延迟与重试适配器（`rest_client_request_duration_seconds`、`rest_client_rate_limiter_duration_seconds`、`rest_client_retries_total`），与 controller-runtime 内置指标一起接入看板。注意这些内置指标的**实际名称与标签并不统一**，
 不要给它们加 `controller_runtime_` 前缀：
 
 | 内置指标 | 标签 | 说明 |
 | --- | --- | --- |
 | **`controller_runtime_reconcile_errors_total`** | `controller` | **调谐错误数**（controller 名固定为 `workspace`）。看板/告警用它代替已删除的 `workspace_reconcile_errors_total` |
+| `controller_runtime_reconcile_panics_total` / `controller_runtime_reconcile_timeouts_total` | `controller` | 调谐 Panic 次数与超时次数（受 `--reconcile-timeout` 控制，默认 `2m`） |
+| `controller_runtime_active_workers` / `controller_runtime_max_concurrent_reconciles` | `controller` | 当前活跃 worker 数与并发上限 |
 | `workqueue_depth` | **`name`** | 队列深度，`name="workspace"`。看板用 `sum(...)` 聚合 |
 | `workqueue_adds_total` | **`name`** | 累计入队次数，看板用 `rate(...)` |
 | **`workqueue_queue_duration_seconds`** | **`name`** | **排队延迟**（进入 ready → 被 worker 取走，不含 rate-limited 重试）。`name="workspace"`；看板/告警用它代替已删除的 `workspace_queue_latency_seconds` |
 | `workqueue_longest_running_processor_seconds` | **`name`** | 当前最长执行时长 |
-| `controller_runtime_max_concurrent_reconciles` | **`controller`**（无 `name`） | worker 并发上限 |
+| `rest_client_requests_total` / `rest_client_request_duration_seconds` / `rest_client_rate_limiter_duration_seconds` | `code`/`verb`/`host` | APIServer 请求 QPS（含 `429`/`5xx`）、延迟及本地限流等待耗时 |
+| `process_resident_memory_bytes` / `go_memstats_heap_inuse_bytes` / `go_goroutines` | —— | 进程 RSS 内存（对照 4Gi limit / 3200MiB GOMEMLIMIT）、Go Heap 与协程水位 |
+| `leader_election_master_status` | `name` | Leader 选举状态（`1` = Leader，`0` = Standby） |
 
 > ⚠️ **`workqueue_*` 系列只有 `name` 标签，没有 `controller` 标签。**
 > 它们由 client-go / component-base 注册（见
@@ -99,25 +119,26 @@ Prometheus 侧只需一条最简抓取规则，不需要 `bearer_token_file`，�
 
 ## 看板结构
 
-看板分两行，共 13 个面板。顶部有**「集群」变量**
-（`label_values(workspace_total_instances, cluster)`，支持单选 / 多选 / All）：
+看板分五个区（含默认折叠的统一网关区），顶部提供**「集群 (`cluster`)」**与**「命名空间 (`namespace`)」**变量（均支持单选 / 多选 / All）：
 
 - 选 **All**：每套集群各一条线、各一个数值，互不干扰；
-- 选 **某一套**：只看该集群，数字与门户页面对应；
+- 选 **某一套集群 / 某命名空间**：按对应范围过滤，`workspace_instances_by_namespace` 可直接与门户 `bocomwork` 页面对齐；
 - 未打 `cluster` 标签的单集群部署仍然兼容（`cluster=~".*"` 匹配空标签）。
-
-所有查询都按 `cluster` 分组（`by (cluster)`），图例形如 `prod · Running`、`prod1 · P95`。
 
 | 行 | 面板 | 说明 |
 | --- | --- | --- |
-| **工作空间规模** | 工作空间总数 | `max(workspace_total_instances)`，全部 Phase 之和，**全集群所有命名空间**（门户页面默认只看 `bocomwork`，两者数字通常不相等，见下） |
-| | Running 实例数 | `max(workspace_running_instances)`，全集群所有命名空间，当前实时水位 |
-| | Running 峰值（同时运行数） | `max(workspace_running_peak_instances)`，进程内高水位 |
-| | 峰值出现时间 | `max(workspace_running_peak_timestamp_seconds) * 1000`，按 `dateTimeAsIso` 渲染（**必须 ×1000**：指标是秒，Grafana 该单位按毫秒解析；漏乘会显示成 1970 年） |
-| | **Running 工作空间数量随时间变化** | **折线图**：Running（绿实线）+ 进程内峰值（橙虚线）+ 总数（蓝线）。图例 `Max` 列即该时间窗口的峰值 |
-| | 各 Phase 在线实例水位 | 按 `phase` 堆叠，看爬坡与休眠回收 |
+| **工作空间规模** | 工作空间总数 / Running / 峰值 / 峰值时间 | 顶部 4 个 stat 与 Running/Phase 趋势折线图 |
+| | 按命名空间分布 / 启动耗时 / 卡死 Starting / 迁移进度 | `workspace_instances_by_namespace`、`workspace_startup_duration_seconds` P50/P95/P99、`workspace_stuck_starting_instances`（2m/5m）、RunAsUser 与网关模式迁移统计 |
 | **调谐引擎** | 调谐吞吐量 / 调谐错误 (5m) | 顶部两个 stat |
-| | 调谐耗时、排队延迟、队列深度、速率与错误率、最长执行与并发 | 引擎容量与健康度 |
+| | 调谐耗时、排队延迟、队列深度、速率与错误率、最长执行与活跃 Worker | 引擎容量与健康度（已补齐 `controller_runtime_active_workers`） |
+| | 按执行路径/子阶段耗时、分阶段错误与 Panic/超时、快路径命中、Egress 广播 | 精准区分 `idle_short_circuit`/`steady`/`full`，快速定位瓶颈阶段 |
+| **APIServer 交互与限流** | APIServer 请求 QPS（按状态码）、请求延迟与客户端限流等待 | 监控 429/5xx、APIServer 延迟与 `--kube-api-qps` 本地限流排队 |
+| **进程资源与高可用** | RSS/Heap 内存、CPU/GC/Goroutines/FDs、Leader 与缓存就绪、代理与 15m 同步滞后 | 盯紧 `4Gi` 容器上限、`GOMEMLIMIT=3200MiB` 与 HA 主备健康度 |
+| **统一网关（默认折叠）** | 请求 QPS、活跃连接与路由条目、`cache_synced` 与异常速率 | `workspace-gateway` 数据面联动观测 |
+
+> **口径提示**：顶部的 `workspace_total_instances` / `workspace_running_instances` 仍为全集群口径；如需与门户单命名空间（如 `bocomwork`）核对，请看「按命名空间实例分布」面板并筛选 `$namespace=bocomwork`。
+
+> 生产日志与排障参数：`install.yaml` 默认启用 `--zap-devel=false` 输出结构化 JSON 日志；`/readyz` 包含 `cache-sync` 检查等待 Informer 首次同步完成；Controller 单次调谐超时受 `--reconcile-timeout`（默认 `2m`）保护；如需临时采集 CPU/Heap Profile，可通过 `--pprof-bind-address=127.0.0.1:6060` 按需开启。
 
 > **口径提醒：看板是「全集群」，门户是「单命名空间」**
 >
@@ -214,28 +235,27 @@ Grafana → Dashboards → New → Import → 上传 `dashboards/workspace-opera
 6. **休眠回收**：大促结束后 `Sleeping`（IdleTimeout 回收）应逐步替换 `Running`，
    队列延迟回落至亚秒级。
 
-## 告警建议（示例 PromQL）
+## 告警规则
+
+完整可落地的 `PrometheusRule` 已提供在 `../prometheus/alert-rules.yaml`（全部表达式已按 `by (cluster)` 分组，支持多集群）。核心示例 PromQL：
 
 ```promql
 # 调谐错误持续出现（内置指标，controller 名固定为 workspace）
-sum(rate(controller_runtime_reconcile_errors_total{controller="workspace"}[5m])) > 0.1
+sum by (cluster) (rate(controller_runtime_reconcile_errors_total{controller="workspace"}[5m])) > 0.1
 
 # 队列积压：排队延迟 P95 超过 2 秒（内置 workqueue 直方图，过滤用 name 而不是 controller）
 histogram_quantile(0.95, sum by (le, cluster) (rate(workqueue_queue_duration_seconds_bucket{name="workspace"}[5m]))) > 2
 
-# Pending/Starting 实例长时间无法进入 Running
-sum(workspace_active_instances{phase=~"Pending|Starting"}) > 100
+# 实例卡在 Pending/Starting 超过 5 分钟（替代固定数量阈值，避免早高峰误报）
+max by (cluster) (workspace_stuck_starting_instances{threshold="5m"}) > 0
 
 # 同时 Running 数量超过容量红线
-max(workspace_running_instances) > 4500
-
-# 同时 Running 的短时峰值超过红线（1 小时内任意时刻，不受抓取间隔影响）
-max(workspace_running_peak_instances) > 4500
+max by (cluster) (workspace_running_instances) > 4500
 
 # 容量逼近：Running 占全部工作空间的比例超过 90%（需要扩容或调小 idleTimeout）
-max(workspace_running_instances) / clamp_min(max(workspace_total_instances), 1) > 0.9
+max by (cluster) (workspace_running_instances) / clamp_min(max by (cluster) (workspace_total_instances), 1) > 0.9
 
-# 窗口口径的峰值（跨 manager 重启仍有效，适合每日容量复盘报表）
-max(max_over_time(workspace_running_instances[24h]))
+# 进程 RSS 内存超过 4Gi 上限的 85%
+max by (cluster, pod) (process_resident_memory_bytes{job="workspace-operator"}) > 3650722201
 ```
 

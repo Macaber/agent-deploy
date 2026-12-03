@@ -32,10 +32,18 @@ spec:
         - record: workspace:running_instances:max_24h
           expr: max_over_time(workspace_running_instances[24h])
 
-        # 全局窗口峰值（多副本/多集群聚合后的单值，便于直接做图表或告警）。
+        # 全局窗口峰值（按 cluster 聚合多副本，便于多集群图表与告警）。
         - record: workspace:running_instances:max_24h:global
-          expr: max(workspace:running_instances:max_24h)
+          expr: max by (cluster) (workspace:running_instances:max_24h)
 
-        # Running 占全部工作空间的占比，用于判断弹性余量是否充足。
+        # Running 占全部工作空间的占比（按 cluster 维度计算），用于判断弹性余量是否充足。
         - record: workspace:running_ratio
-          expr: max(workspace_running_instances) / clamp_min(max(workspace_total_instances), 1)
+          expr: max by (cluster) (workspace_running_instances) / clamp_min(max by (cluster) (workspace_total_instances), 1)
+
+        # 5 分钟调谐错误率（按 cluster 聚合）。
+        - record: workspace:reconcile:error_rate_5m
+          expr: sum by (cluster) (rate(controller_runtime_reconcile_errors_total{controller="workspace"}[5m]))
+
+        # 5 分钟全量/综合调谐耗时 P99（按 cluster 聚合）。
+        - record: workspace:reconcile:p99_5m
+          expr: histogram_quantile(0.99, sum by (le, cluster) (rate(workspace_reconcile_duration_seconds_bucket[5m])))

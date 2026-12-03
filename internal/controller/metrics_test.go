@@ -17,12 +17,18 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"net/url"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	clientmetrics "k8s.io/client-go/tools/metrics"
 
 	aiv1alpha1 "github.com/example/workspace-operator/api/v1alpha1"
 )
@@ -403,5 +409,185 @@ func BenchmarkWorkspacePhaseTrackerSet(b *testing.B) {
 			phase = aiv1alpha1.WorkspaceSleeping
 		}
 		t.set(key, phase)
+	}
+}
+
+func histogramSampleCount(t *testing.T, o prometheus.Observer) uint64 {
+	t.Helper()
+	m, ok := o.(prometheus.Metric)
+	if !ok {
+		t.Fatalf("observer does not implement prometheus.Metric")
+	}
+	var pb dto.Metric
+	if err := m.Write(&pb); err != nil {
+		t.Fatalf("write metric: %v", err)
+	}
+	return pb.GetHistogram().GetSampleCount()
+}
+
+func TestWorkspaceInstancesByNamespaceTrackingAndCleanup(t *testing.T) {
+	registerWorkspaceMetrics()
+	resetPhaseTracker(t)
+	resetDerivedGauges(t)
+	workspaceInstancesByNamespace.Reset()
+
+	k1 := types.NamespacedName{Namespace: nsOne, Name: wsName1}
+	k2 := types.NamespacedName{Namespace: nsOne, Name: wsName2}
+	k3 := types.NamespacedName{Namespace: nsTwo, Name: wsName3}
+
+	workspacePhases.set(k1, aiv1alpha1.WorkspaceStarting)
+	workspacePhases.set(k2, aiv1alpha1.WorkspaceRunning)
+	workspacePhases.set(k3, aiv1alpha1.WorkspaceSleeping)
+
+	if got := testutil.ToFloat64(workspaceInstancesByNamespace.WithLabelValues(nsOne, string(aiv1alpha1.WorkspaceStarting))); got != 1 {
+		t.Errorf("expected 1 Starting in %s, got %v", nsOne, got)
+	}
+	if got := testutil.ToFloat64(workspaceInstancesByNamespace.WithLabelValues(nsOne, string(aiv1alpha1.WorkspaceRunning))); got != 1 {
+		t.Errorf("expected 1 Running in %s, got %v", nsOne, got)
+	}
+	if got := testutil.ToFloat64(workspaceInstancesByNamespace.WithLabelValues(nsTwo, string(aiv1alpha1.WorkspaceSleeping))); got != 1 {
+		t.Errorf("expected 1 Sleeping in %s, got %v", nsTwo, got)
+	}
+
+	// Transition moves k1 within nsOne.
+	workspacePhases.set(k1, aiv1alpha1.WorkspaceRunning)
+	if got := testutil.ToFloat64(workspaceInstancesByNamespace.WithLabelValues(nsOne, string(aiv1alpha1.WorkspaceStarting))); got != 0 {
+		t.Errorf("expected 0 Starting in %s after transition, got %v", nsOne, got)
+	}
+	if got := testutil.ToFloat64(workspaceInstancesByNamespace.WithLabelValues(nsOne, string(aiv1alpha1.WorkspaceRunning))); got != 2 {
+		t.Errorf("expected 2 Running in %s after transition, got %v", nsOne, got)
+	}
+
+	// Removing the last workspace in nsTwo must delete its namespace series.
+	workspacePhases.unset(k3)
+	if n := testutil.CollectAndCount(workspaceInstancesByNamespace); n != len(allWorkspaceMetricPhases)+1 {
+		t.Errorf("expected only %s series (%d) after removing %s, got %d", nsOne, len(allWorkspaceMetricPhases)+1, nsTwo, n)
+	}
+
+	// resetAllWithStartHints drops removed namespaces cleanly.
+	workspacePhases.resetAllWithStartHints(map[types.NamespacedName]aiv1alpha1.WorkspacePhase{
+		k3: aiv1alpha1.WorkspaceStopped,
+	}, nil)
+	if n := testutil.CollectAndCount(workspaceInstancesByNamespace); n != len(allWorkspaceMetricPhases)+1 {
+		t.Errorf("expected only %s series (%d) after reset, got %d", nsTwo, len(allWorkspaceMetricPhases)+1, n)
+	}
+	if got := testutil.ToFloat64(workspaceInstancesByNamespace.WithLabelValues(nsTwo, string(aiv1alpha1.WorkspaceStopped))); got != 1 {
+		t.Errorf("expected 1 Stopped in %s after reset, got %v", nsTwo, got)
+	}
+}
+
+func TestWorkspaceStuckStartingAndStartupDuration(t *testing.T) {
+	registerWorkspaceMetrics()
+	resetDerivedGauges(t)
+
+	now := time.Unix(2000, 0)
+	tr := newWorkspacePhaseTracker()
+	tr.now = func() time.Time { return now }
+
+	k1 := types.NamespacedName{Namespace: nsOne, Name: wsName1}
+	k2 := types.NamespacedName{Namespace: nsOne, Name: wsName2}
+	k3 := types.NamespacedName{Namespace: nsTwo, Name: wsName3}
+
+	beforeCount := histogramSampleCount(t, workspaceStartupDuration)
+
+	tr.set(k1, aiv1alpha1.WorkspaceStarting)
+	now = now.Add(3 * time.Minute)
+	tr.set(k2, aiv1alpha1.WorkspacePending)
+	tr.refreshStuckStarting()
+
+	if got := testutil.ToFloat64(workspaceStuckStartingInstances.WithLabelValues(stuckThreshold2m)); got != 1 {
+		t.Errorf("expected 1 workspace >=2m stuck, got %v", got)
+	}
+	if got := testutil.ToFloat64(workspaceStuckStartingInstances.WithLabelValues(stuckThreshold5m)); got != 0 {
+		t.Errorf("expected 0 workspaces >=5m stuck, got %v", got)
+	}
+
+	now = now.Add(3 * time.Minute) // k1 = 6m, k2 = 3m
+	tr.refreshStuckStarting()
+	if got := testutil.ToFloat64(workspaceStuckStartingInstances.WithLabelValues(stuckThreshold2m)); got != 2 {
+		t.Errorf("expected 2 workspaces >=2m stuck, got %v", got)
+	}
+	if got := testutil.ToFloat64(workspaceStuckStartingInstances.WithLabelValues(stuckThreshold5m)); got != 1 {
+		t.Errorf("expected 1 workspace >=5m stuck, got %v", got)
+	}
+
+	// k1 transitions to Running: startup duration is observed and k1 leaves stuck map.
+	tr.observeRunningTransition(k1, nil, time.Time{})
+	tr.set(k1, aiv1alpha1.WorkspaceRunning)
+	tr.refreshStuckStarting()
+
+	if afterCount := histogramSampleCount(t, workspaceStartupDuration); afterCount != beforeCount+1 {
+		t.Errorf("expected startup duration sample count %d, got %d", beforeCount+1, afterCount)
+	}
+	if got := testutil.ToFloat64(workspaceStuckStartingInstances.WithLabelValues(stuckThreshold5m)); got != 0 {
+		t.Errorf("expected 0 workspaces >=5m stuck after k1 became Running, got %v", got)
+	}
+
+	// resetAllWithStartHints preserves k2's existing startingSince and seeds k3 from startHints.
+	hintTime := now.Add(-6 * time.Minute)
+	tr.resetAllWithStartHints(
+		map[types.NamespacedName]aiv1alpha1.WorkspacePhase{
+			k2: aiv1alpha1.WorkspaceStarting,
+			k3: aiv1alpha1.WorkspaceStarting,
+		},
+		map[types.NamespacedName]time.Time{
+			k2: now, // must NOT overwrite existing startingSince (3m old)
+			k3: hintTime,
+		},
+	)
+	if got := testutil.ToFloat64(workspaceStuckStartingInstances.WithLabelValues(stuckThreshold2m)); got != 2 {
+		t.Errorf("expected 2 workspaces >=2m stuck after resetAllWithStartHints, got %v", got)
+	}
+	if got := testutil.ToFloat64(workspaceStuckStartingInstances.WithLabelValues(stuckThreshold5m)); got != 1 {
+		t.Errorf("expected 1 workspace >=5m stuck from startHints, got %v", got)
+	}
+
+	// Fallback startup duration from lastActiveTime when startingSince is absent.
+	lastActive := metav1.NewTime(now.Add(-45 * time.Second))
+	tr.observeRunningTransition(types.NamespacedName{Namespace: nsTwo, Name: "ws-fallback"}, &lastActive, time.Time{})
+	if afterCount := histogramSampleCount(t, workspaceStartupDuration); afterCount != beforeCount+2 {
+		t.Errorf("expected fallback startup duration sample count %d, got %d", beforeCount+2, afterCount)
+	}
+}
+
+func TestSetCacheSyncedMigrationMetricsAndClientGoMetrics(t *testing.T) {
+	registerWorkspaceMetrics()
+	SetCacheSynced(false)
+	if got := testutil.ToFloat64(workspaceCacheSynced); got != 0 {
+		t.Errorf("expected workspace_cache_synced=0, got %v", got)
+	}
+	SetCacheSynced(true)
+	if got := testutil.ToFloat64(workspaceCacheSynced); got != 1 {
+		t.Errorf("expected workspace_cache_synced=1, got %v", got)
+	}
+
+	setMigrationModeMetrics(10, 25, 3, 30, 8)
+	if got := testutil.ToFloat64(workspaceRunAsUserInstances.WithLabelValues(runAsUserModeNonRoot)); got != 25 {
+		t.Errorf("expected nonroot=25, got %v", got)
+	}
+	if got := testutil.ToFloat64(workspaceIngressModeInstances.WithLabelValues(ingressModeUnified)); got != 30 {
+		t.Errorf("expected unified_gateway=30, got %v", got)
+	}
+
+	RegisterClientGoMetrics()
+	RegisterClientGoMetrics()
+
+	u := url.URL{Scheme: "https", Host: "10.0.0.1:6443", Path: "/apis/ai.example.com/v1alpha1/workspaces/ws-a"}
+	beforeReq := histogramSampleCount(t, restClientRequestDuration.WithLabelValues("GET", u.Host))
+	beforeRL := histogramSampleCount(t, restClientRateLimiterDuration.WithLabelValues("GET", u.Host))
+	beforeRetry := testutil.ToFloat64(restClientRetriesTotal.WithLabelValues("429", "GET", u.Host))
+
+	clientmetrics.RequestLatency.Observe(context.Background(), "GET", u, 25*time.Millisecond)
+	clientmetrics.RateLimiterLatency.Observe(context.Background(), "GET", u, 5*time.Millisecond)
+	clientmetrics.RequestRetry.IncrementRetry(context.Background(), "429", "GET", u.Host)
+
+	if got := histogramSampleCount(t, restClientRequestDuration.WithLabelValues("GET", u.Host)); got != beforeReq+1 {
+		t.Errorf("expected rest_client_request_duration_seconds count %d, got %d", beforeReq+1, got)
+	}
+	if got := histogramSampleCount(t, restClientRateLimiterDuration.WithLabelValues("GET", u.Host)); got != beforeRL+1 {
+		t.Errorf("expected rest_client_rate_limiter_duration_seconds count %d, got %d", beforeRL+1, got)
+	}
+	if got := testutil.ToFloat64(restClientRetriesTotal.WithLabelValues("429", "GET", u.Host)); got != beforeRetry+1 {
+		t.Errorf("expected rest_client_retries_total %v, got %v", beforeRetry+1, got)
 	}
 }

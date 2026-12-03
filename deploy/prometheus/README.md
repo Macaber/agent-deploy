@@ -1,6 +1,6 @@
 # 把 Workspace Operator 监控接入 Prometheus
 
-本文是**接入操作手册**（纯运维动作，不改代码）。看板本身见 `../grafana/`。
+本文是**接入操作手册**（纯运维动作，不改代码）。看板本身见 `../grafana/`；生产告警规则与多集群 Recording Rules 见同目录的 `alert-rules.yaml` 与 `recording-rules.yaml`。
 
 涉及的已部署对象（全部随 `deploy/install.yaml` 交付）：
 
@@ -95,6 +95,11 @@ kubectl apply -n monitoring -f servicemonitor.yaml
 
 # 确认创建成功
 kubectl -n monitoring get servicemonitor agent-deploy-controller-manager
+
+# （可选，推荐）同时下发多集群 Recording Rules 与生产告警规则
+# 注意同步修改文件内的 release 标签以匹配你的 Prometheus CR ruleSelector
+kubectl apply -n monitoring -f recording-rules.yaml
+kubectl apply -n monitoring -f alert-rules.yaml
 ```
 
 ### A4. 确认 Prometheus 已重新加载

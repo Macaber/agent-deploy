@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"sync/atomic"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -291,5 +292,17 @@ func TestEnvBool(t *testing.T) {
 	t.Setenv("DISABLE_PER_WORKSPACE_INGRESS", "true")
 	if !envBool("DISABLE_PER_WORKSPACE_INGRESS") {
 		t.Fatal("expected the switch to be read from the environment")
+	}
+}
+
+func TestCacheSyncCheck(t *testing.T) {
+	synced := &atomic.Bool{}
+	check := newCacheSyncCheck(synced)
+	if err := check(nil); err == nil {
+		t.Fatal("expected readyz cache-sync check to fail before cache sync")
+	}
+	synced.Store(true)
+	if err := check(nil); err != nil {
+		t.Fatalf("expected readyz cache-sync check to pass after cache sync, got %v", err)
 	}
 }

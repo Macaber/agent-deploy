@@ -122,6 +122,9 @@ type WorkspaceReconciler struct {
 	// is rebuilt from a cluster-wide Workspace list (Task 5.2). Defaults to 15 minutes
 	// if unset or <= 0.
 	ActiveInstancesSyncInterval time.Duration
+	// ReconciliationTimeout bounds each single Reconcile call context. 0 leaves
+	// controller-runtime's default (no timeout).
+	ReconciliationTimeout time.Duration
 	// DisablePerWorkspaceIngress stops creating <ws>-ingress objects because the
 	// unified workspace-gateway now serves them (Phase 1). Defaults to false.
 	DisablePerWorkspaceIngress bool
@@ -162,13 +165,13 @@ type WorkspaceReconciler struct {
 var errWorkspaceGone = errors.New("workspace no longer exists")
 
 // Reconcile instruments the reconciliation loop with the Workspace Prometheus
-// metrics (duration histogram, error counter) and delegates the actual work to
+// metrics (duration histograms, error counters) and delegates the actual work to
 // reconcile.
 func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	registerWorkspaceMetrics()
 
 	start := time.Now()
-	result, err := r.reconcile(ctx, req)
+	result, path, err := r.reconcile(ctx, req)
 	if errors.Is(err, errWorkspaceGone) {
 		// A delete-event reconcile that found nothing to do is not a
 		// reconciliation: keeping it out of the histogram protects the
@@ -176,13 +179,24 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		// controller-runtime's controller_runtime_reconcile_errors_total.
 		return ctrl.Result{}, nil
 	}
-	workspaceReconcileDuration.Observe(time.Since(start).Seconds())
+	elapsed := time.Since(start).Seconds()
+	workspaceReconcileDuration.Observe(elapsed)
+	if path != "" {
+		workspaceReconcileByPathDuration.WithLabelValues(path).Observe(elapsed)
+	}
 	return result, err
+}
+
+func observeReconcileStage(stage string, start time.Time, err error) {
+	workspaceReconcileStageDuration.WithLabelValues(stage).Observe(time.Since(start).Seconds())
+	if err != nil {
+		workspaceReconcileErrorsTotal.WithLabelValues(stage).Inc()
+	}
 }
 
 // reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
-func (r *WorkspaceReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *WorkspaceReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, string, error) {
 	log := logf.FromContext(ctx)
 
 	// Fetch Workspace
@@ -197,13 +211,16 @@ func (r *WorkspaceReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 			// The shared namespace-level NetworkPolicy template must therefore be
 			// garbage-collected from this branch, or it leaks in every tenant
 			// namespace forever.
+			netpolStart := time.Now()
 			if err := r.maybeDeleteSharedNetworkPolicy(ctx, req.Namespace, req.NamespacedName); err != nil {
+				observeReconcileStage(reconcileStageNetpol, netpolStart, err)
 				log.Error(err, "Failed to clean up shared NetworkPolicy template", "namespace", req.Namespace)
-				return ctrl.Result{}, err
+				return ctrl.Result{}, reconcilePathDelete, err
 			}
-			return ctrl.Result{}, errWorkspaceGone
+			return ctrl.Result{}, reconcilePathDelete, errWorkspaceGone
 		}
-		return ctrl.Result{}, err
+		workspaceReconcileErrorsTotal.WithLabelValues(reconcileStageFetch).Inc()
+		return ctrl.Result{}, reconcilePathFull, err
 	}
 
 	// 删除处理：不自动删除 PV 和 PVC（包括 OSS 方案），保留持久化存储与底层数据。
@@ -227,8 +244,9 @@ func (r *WorkspaceReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 				return r.Update(ctx, latestWs)
 			})
 			if err != nil {
+				workspaceReconcileErrorsTotal.WithLabelValues(reconcileStageFinalizer).Inc()
 				log.Error(err, "Failed to remove legacy finalizer from Workspace", "workspace", ws.Name)
-				return ctrl.Result{}, err
+				return ctrl.Result{}, reconcilePathDelete, err
 			}
 			log.Info("Successfully removed legacy finalizer for Workspace", "workspace", ws.Name)
 		}
@@ -237,11 +255,14 @@ func (r *WorkspaceReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 		// when the last Workspace in the namespace is going away. This branch only
 		// runs while a legacy finalizer still holds the object; the normal (no
 		// finalizer) deletion path is handled in the NotFound branch above.
-		if err := r.maybeDeleteSharedNetworkPolicy(ctx, ws.Namespace, req.NamespacedName); err != nil {
+		netpolStart := time.Now()
+		err := r.maybeDeleteSharedNetworkPolicy(ctx, ws.Namespace, req.NamespacedName)
+		observeReconcileStage(reconcileStageNetpol, netpolStart, err)
+		if err != nil {
 			log.Error(err, "Failed to clean up shared NetworkPolicy template", "namespace", ws.Namespace)
-			return ctrl.Result{}, err
+			return ctrl.Result{}, reconcilePathDelete, err
 		}
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, reconcilePathDelete, nil
 	}
 
 	// 若旧版本已注入 finalizer，在正常调谐中主动清理移除
@@ -293,11 +314,13 @@ func (r *WorkspaceReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 			return r.Status().Update(ctx, latestWs)
 		})
 		if err != nil {
-			return ctrl.Result{}, err
+			workspaceReconcileErrorsTotal.WithLabelValues(reconcileStageInitStatus).Inc()
+			return ctrl.Result{}, reconcilePathFull, err
 		}
 		// Re-fetch to get latest resourceVersion
 		if err := r.Get(ctx, req.NamespacedName, ws); err != nil {
-			return ctrl.Result{}, err
+			workspaceReconcileErrorsTotal.WithLabelValues(reconcileStageInitStatus).Inc()
+			return ctrl.Result{}, reconcilePathFull, err
 		}
 	}
 
@@ -317,10 +340,12 @@ func (r *WorkspaceReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 				return r.Update(ctx, latestWs)
 			})
 			if err != nil {
-				return ctrl.Result{}, err
+				workspaceReconcileErrorsTotal.WithLabelValues(reconcileStageOALabel).Inc()
+				return ctrl.Result{}, reconcilePathFull, err
 			}
 			if err := r.Get(ctx, req.NamespacedName, ws); err != nil {
-				return ctrl.Result{}, err
+				workspaceReconcileErrorsTotal.WithLabelValues(reconcileStageOALabel).Inc()
+				return ctrl.Result{}, reconcilePathFull, err
 			}
 		}
 	}
@@ -330,46 +355,66 @@ func (r *WorkspaceReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 	// converged, avoiding uncached PVC/Service/Ingress/Deployment reads.
 	shortCircuit, err := r.canShortCircuitIdleWorkspace(ctx, ws, log)
 	if err != nil {
-		return ctrl.Result{}, err
+		workspaceReconcileErrorsTotal.WithLabelValues(reconcileStageShortCircuit).Inc()
+		return ctrl.Result{}, reconcilePathIdleShortCircuit, err
 	}
 	if shortCircuit {
-		if err := r.reconcileNetworkPolicy(ctx, ws); err != nil {
+		workspaceReconcileFastpathTotal.WithLabelValues(fastpathIdleShortCircuit).Inc()
+		netpolStart := time.Now()
+		err := r.reconcileNetworkPolicy(ctx, ws)
+		observeReconcileStage(reconcileStageNetpol, netpolStart, err)
+		if err != nil {
 			log.Error(err, "Failed to reconcile NetworkPolicy")
-			return ctrl.Result{}, err
+			return ctrl.Result{}, reconcilePathIdleShortCircuit, err
 		}
 		workspacePhases.set(req.NamespacedName, ws.Status.Phase)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, reconcilePathIdleShortCircuit, nil
 	}
 
 	// 2. Reconcile children (PVC, Deployment, Service, Ingress)
+	pvcStart := time.Now()
 	pvc, err := r.reconcilePVC(ctx, ws)
+	observeReconcileStage(reconcileStagePVC, pvcStart, err)
 	if err != nil {
 		log.Error(err, "Failed to reconcile PVC")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, reconcilePathFull, err
 	}
 	pvcName := pvc.Name
 
-	deployName, reconciledReplicas, err := r.reconcileDeployment(ctx, ws, pvcName, pvc)
+	deployStart := time.Now()
+	deployName, reconciledReplicas, specHashHit, err := r.reconcileDeploymentWithHit(ctx, ws, pvcName, pvc)
+	observeReconcileStage(reconcileStageDeployment, deployStart, err)
 	if err != nil {
 		log.Error(err, "Failed to reconcile Deployment")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, reconcilePathFull, err
+	}
+	reconcilePath := reconcilePathFull
+	if specHashHit {
+		reconcilePath = reconcilePathSteady
 	}
 
+	svcStart := time.Now()
 	svcName, err := r.reconcileService(ctx, ws)
+	observeReconcileStage(reconcileStageService, svcStart, err)
 	if err != nil {
 		log.Error(err, "Failed to reconcile Service")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, reconcilePath, err
 	}
 
+	ingressStart := time.Now()
 	endpoint, err := r.reconcileIngress(ctx, ws, svcName)
+	observeReconcileStage(reconcileStageIngress, ingressStart, err)
 	if err != nil {
 		log.Error(err, "Failed to reconcile Ingress")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, reconcilePath, err
 	}
 
-	if err := r.reconcileNetworkPolicy(ctx, ws); err != nil {
+	netpolStart := time.Now()
+	err = r.reconcileNetworkPolicy(ctx, ws)
+	observeReconcileStage(reconcileStageNetpol, netpolStart, err)
+	if err != nil {
 		log.Error(err, "Failed to reconcile NetworkPolicy")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, reconcilePath, err
 	}
 
 	// 3. Status Phase logic & Idle Timeout logic
@@ -379,6 +424,7 @@ func (r *WorkspaceReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 	oldPodName := ws.Status.PodName
 	oldPVCName := ws.Status.PVCName
 	oldEndpoint := ws.Status.Endpoint
+	oldLastActiveTime := ws.Status.LastActiveTime
 	oldStartedAt := ws.Status.StartedAt
 	oldRunAsUser := ws.Status.RunAsUser
 
@@ -474,6 +520,7 @@ func (r *WorkspaceReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 		desiredStartedAt := ws.Status.StartedAt
 		desiredRunAsUser := ws.Status.RunAsUser
 
+		statusStart := time.Now()
 		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			latestWs := &aiv1alpha1.Workspace{}
 			if err := r.Get(ctx, req.NamespacedName, latestWs); err != nil {
@@ -495,15 +542,20 @@ func (r *WorkspaceReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 			}
 			return r.Status().Update(ctx, latestWs)
 		})
+		observeReconcileStage(reconcileStageStatus, statusStart, err)
 		if err != nil {
-			return ctrl.Result{}, err
+			return ctrl.Result{}, reconcilePath, err
 		}
+	}
+
+	if oldPhase != aiv1alpha1.WorkspaceRunning && ws.Status.Phase == aiv1alpha1.WorkspaceRunning {
+		workspacePhases.observeRunningTransition(req.NamespacedName, oldLastActiveTime, ws.CreationTimestamp.Time)
 	}
 
 	// Track the Workspace in the active instances gauge with its final phase.
 	workspacePhases.set(req.NamespacedName, ws.Status.Phase)
 
-	return ctrl.Result{RequeueAfter: nextRequeue}, nil
+	return ctrl.Result{RequeueAfter: nextRequeue}, reconcilePath, nil
 }
 
 // observedDeploymentRunAsUser returns the Pod-level RunAsUser configured on
@@ -1579,6 +1631,16 @@ func (r *WorkspaceReconciler) reconcileDeployment(
 	pvcName string,
 	pvc *corev1.PersistentVolumeClaim,
 ) (string, int32, error) {
+	name, replicas, _, err := r.reconcileDeploymentWithHit(ctx, ws, pvcName, pvc)
+	return name, replicas, err
+}
+
+func (r *WorkspaceReconciler) reconcileDeploymentWithHit(
+	ctx context.Context,
+	ws *aiv1alpha1.Workspace,
+	pvcName string,
+	pvc *corev1.PersistentVolumeClaim,
+) (string, int32, bool, error) {
 	log := logf.FromContext(ctx)
 	deployName := ws.Name + "-deploy"
 
@@ -1587,7 +1649,7 @@ func (r *WorkspaceReconciler) reconcileDeployment(
 	cachedDeploy := &appsv1.Deployment{}
 	cachedErr := r.Get(ctx, client.ObjectKey{Namespace: ws.Namespace, Name: deployName}, cachedDeploy)
 	if cachedErr != nil && !apierrors.IsNotFound(cachedErr) {
-		return "", 0, cachedErr
+		return "", 0, false, cachedErr
 	}
 
 	// Operator always owns Deployment.spec.replicas (Stopped / IdleTimeout / default 1).
@@ -1601,10 +1663,10 @@ func (r *WorkspaceReconciler) reconcileDeployment(
 			zero := int32(0)
 			cachedDeploy.Spec.Replicas = &zero
 			if patchErr := r.Patch(ctx, cachedDeploy, client.MergeFrom(before)); patchErr != nil {
-				return "", 0, patchErr
+				return "", 0, false, patchErr
 			}
 		}
-		return deployName, 0, nil
+		return deployName, 0, false, nil
 	}
 
 	migrateEgress := false
@@ -1613,28 +1675,31 @@ func (r *WorkspaceReconciler) reconcileDeployment(
 		var migrationErr error
 		modeConfig, migrationErr = r.readOrInitializeEgress(ctx)
 		if migrationErr != nil {
-			return "", 0, migrationErr
+			return "", 0, false, migrationErr
 		}
 		migrateEgress = modeConfig.EffectiveMode() == egress.ModeAllowlist
 	}
 
 	parts, err := r.buildDesiredDeploymentSpec(ctx, ws, pvcName, pvc, migrateEgress, modeConfig)
 	if err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
 
 	if cachedErr == nil && deploymentMatchesCachedSpec(cachedDeploy, desiredReplicas, parts) {
+		workspaceReconcileFastpathTotal.WithLabelValues(fastpathSpecHashHit).Inc()
 		if unifiedEgressEnabled() {
 			if _, egressErr := r.ensureEgressPolicies(ctx, ws, modeConfig, false); egressErr != nil {
-				return "", 0, egressErr
+				return "", 0, false, egressErr
 			}
 		}
-		return deployName, desiredReplicas, nil
+		return deployName, desiredReplicas, true, nil
 	}
+
+	workspaceReconcileFastpathTotal.WithLabelValues(fastpathSpecHashMiss).Inc()
 
 	if unifiedEgressEnabled() {
 		if _, migrationErr := r.prepareEgressConfig(ctx, ws, modeConfig); migrationErr != nil {
-			return "", 0, migrationErr
+			return "", 0, false, migrationErr
 		}
 	}
 
@@ -1666,28 +1731,28 @@ func (r *WorkspaceReconciler) reconcileDeployment(
 				},
 			}
 			if err := ctrl.SetControllerReference(ws, deploy, r.Scheme); err != nil {
-				return "", 0, err
+				return "", 0, false, err
 			}
 			if err := r.Create(ctx, deploy); err != nil {
-				return "", 0, err
+				return "", 0, false, err
 			}
-			return deployName, desiredReplicas, nil
+			return deployName, desiredReplicas, false, nil
 		}
-		return "", 0, err
+		return "", 0, false, err
 	}
 
 	needsUpdate, err := syncDeploymentSpec(deploy, desiredReplicas, parts)
 	if err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
 	if needsUpdate {
 		log.Info("Updating Deployment spec due to changes", "deployment", deployName)
 		if err := r.Update(ctx, deploy); err != nil {
-			return "", 0, err
+			return "", 0, false, err
 		}
 	}
 
-	return deploy.Name, desiredReplicas, nil
+	return deploy.Name, desiredReplicas, false, nil
 }
 
 // computeDesiredReplicas returns the desired Deployment replica count.
@@ -1785,11 +1850,13 @@ func (r *WorkspaceReconciler) reconcileService(ctx context.Context, ws *aiv1alph
 func (r *WorkspaceReconciler) reconcileIngress(ctx context.Context, ws *aiv1alpha1.Workspace, svcName string) (string, error) {
 	host := getWorkspaceHost(ws.Name)
 	if r.useUnifiedGateway(ws) {
+		workspaceReconcileFastpathTotal.WithLabelValues(fastpathUnifiedGateway).Inc()
 		// The wildcard Ingress already routes this host to workspace-gateway.
 		// Status.Endpoint is still written by the caller, so api-server and
 		// canShortCircuitIdleWorkspace are unaffected.
 		return host, nil
 	}
+	workspaceReconcileFastpathTotal.WithLabelValues(fastpathLegacyIngress).Inc()
 
 	ingressName := ws.Name + "-ingress"
 	desired := BuildWorkspaceIngress(ws, svcName)
@@ -2268,7 +2335,10 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		maxConcurrent = 30
 	}
 
-	controllerOptions := controller.Options{MaxConcurrentReconciles: maxConcurrent}
+	controllerOptions := controller.Options{
+		MaxConcurrentReconciles: maxConcurrent,
+		ReconciliationTimeout:   r.ReconciliationTimeout,
+	}
 
 	// Run the periodic workspace_active_instances resync alongside the controller.
 	// It runs under leader election like the controller itself.
@@ -2309,34 +2379,76 @@ func (r *WorkspaceReconciler) Start(ctx context.Context) error {
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	stuckTicker := time.NewTicker(1 * time.Minute)
+	defer stuckTicker.Stop()
 
+	r.syncActiveInstances(ctx)
 	for {
-		r.syncActiveInstances(ctx)
 		select {
 		case <-ctx.Done():
 			log.Info("Stopping Workspace active instances metric syncer")
 			return nil
 		case <-ticker.C:
+			r.syncActiveInstances(ctx)
+		case <-stuckTicker.C:
+			workspacePhases.refreshStuckStarting()
 		}
 	}
 }
 
 // syncActiveInstances lists all Workspaces and resets the gauge from the snapshot.
 func (r *WorkspaceReconciler) syncActiveInstances(ctx context.Context) {
+	registerWorkspaceMetrics()
+	start := time.Now()
 	log := logf.FromContext(ctx)
 	wsList := &aiv1alpha1.WorkspaceList{}
 	if err := r.List(ctx, wsList); err != nil {
 		if ctx.Err() != nil {
 			return
 		}
+		workspaceMetricsSyncErrorsTotal.Inc()
 		log.Error(err, "Failed to list Workspaces for active instances metric sync")
 		return
 	}
 	phases := make(map[types.NamespacedName]aiv1alpha1.WorkspacePhase, len(wsList.Items))
+	startHints := make(map[types.NamespacedName]time.Time)
+	var runAsRoot, runAsNonRoot, runAsUnknown int
+	var unifiedGW, legacyIngress int
+
 	for i := range wsList.Items {
-		phases[types.NamespacedName{Namespace: wsList.Items[i].Namespace, Name: wsList.Items[i].Name}] = wsList.Items[i].Status.Phase
+		item := &wsList.Items[i]
+		key := types.NamespacedName{Namespace: item.Namespace, Name: item.Name}
+		phases[key] = item.Status.Phase
+
+		if isStartingPhase(item.Status.Phase) {
+			switch {
+			case item.Status.LastActiveTime != nil && !item.Status.LastActiveTime.IsZero():
+				startHints[key] = item.Status.LastActiveTime.Time
+			case !item.CreationTimestamp.IsZero():
+				startHints[key] = item.CreationTimestamp.Time
+			}
+		}
+
+		switch {
+		case item.Status.RunAsUser == nil:
+			runAsUnknown++
+		case *item.Status.RunAsUser > 0:
+			runAsNonRoot++
+		default:
+			runAsRoot++
+		}
+
+		if r.useUnifiedGateway(item) {
+			unifiedGW++
+		} else {
+			legacyIngress++
+		}
 	}
-	workspacePhases.resetAll(phases)
+
+	workspacePhases.resetAllWithStartHints(phases, startHints)
+	setMigrationModeMetrics(runAsRoot, runAsNonRoot, runAsUnknown, unifiedGW, legacyIngress)
+	workspaceMetricsSyncDuration.Observe(time.Since(start).Seconds())
+	workspaceMetricsSyncLastSuccess.Set(float64(time.Now().Unix()))
 
 	// Backfill StartedAt for historical workspaces on startup so UI displays start time immediately.
 	r.backfillStartedAtOnce.Do(func() {

@@ -116,7 +116,11 @@ func egressConfigBroadcastHandler(r *WorkspaceReconciler) handler.EventHandler {
 		if err := r.List(ctx, list); err != nil {
 			return
 		}
-		pacer.pace(q, workspaceRequests(list.Items))
+		reqs := workspaceRequests(list.Items)
+		if len(reqs) > 0 {
+			workspaceEgressBroadcastEnqueuedTotal.WithLabelValues(broadcastSourceConfigMap).Add(float64(len(reqs)))
+			pacer.pace(q, reqs)
+		}
 	}
 	return handler.Funcs{
 		CreateFunc: func(ctx context.Context, e event.TypedCreateEvent[client.Object], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
@@ -161,6 +165,7 @@ func netpolBroadcastHandler(r *WorkspaceReconciler) handler.EventHandler {
 			return
 		}
 		if !unifiedEgressEnabled() {
+			workspaceEgressBroadcastEnqueuedTotal.WithLabelValues(broadcastSourceNetpol).Inc()
 			q.Add(keys[slices.Min(names)])
 			return
 		}
@@ -168,6 +173,7 @@ func netpolBroadcastHandler(r *WorkspaceReconciler) handler.EventHandler {
 		for _, name := range names {
 			reqs = append(reqs, keys[name])
 		}
+		workspaceEgressBroadcastEnqueuedTotal.WithLabelValues(broadcastSourceNetpol).Add(float64(len(reqs)))
 		pacer.pace(q, reqs)
 	}
 	return handler.Funcs{
