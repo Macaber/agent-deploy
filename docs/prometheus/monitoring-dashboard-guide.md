@@ -443,4 +443,4 @@ kubectl -n ingress-nginx logs -l app.kubernetes.io/name=ingress-nginx \
 - `deploy/prometheus/alert-rules.yaml`
 - `deploy/prometheus/prometheus-agent-deploy.yaml`
 - `deploy/grafana/README.md`
-- `docs/workspace_gateway_design.md`
+- `docs/design/workspace_gateway_design.md`

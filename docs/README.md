@@ -1,6 +1,6 @@
 # agent-deploy 文档中心（总索引）
 
-本目录收录 `agent-deploy` 平台的全部文档，按**文档性质**（技术说明 / 架构分析与演进设计 / 接口与工具手册 / 部署与投产 Runbook / 合规材料）分类存放于五个子目录中。
+本目录收录 `agent-deploy` 平台的全部文档，按**文档性质**（技术说明 / 架构分析与演进设计 / 接口与工具手册 / 部署与投产 Runbook / 监控与告警 / 合规材料）分类存放于六个子目录中。
 
 ---
 
@@ -14,6 +14,7 @@ docs/
 ├── reference/                         # 【技术说明 · 参考手册】API 接口、Workspace CRD 参数与迁移工具指南
 ├── runbooks/                          # 【运维操作 · 部署与迁移】离线全量部署 SOP、专项迁移与版本投产手册
 │   └── releases/                      #   单次版本投产 Runbook 与历史封板记录
+├── prometheus/                        # 【监控与告警 · 观测】Prometheus 指标、Grafana 看板与告警使用指南
 └── egress-licenses/                   # 【合规材料 · 开源审计】出站代理镜像依赖清单与版权声明
 ```
 
@@ -24,7 +25,7 @@ docs/
 | 阅读场景 | 推荐起点 | 补充阅读 |
 | :--- | :--- | :--- |
 | **新接手项目 / 生产值班排障** | [生产架构全景与排障实战手册](architecture/production_architecture_and_troubleshooting.md) | [系统部署架构与组件职责](architecture/deployment_architecture.md) |
-| **监控看板与告警排障** | [监控看板使用指南](runbooks/monitoring-dashboard-guide.md) | [Prometheus 指标抓取与告警配置](../deploy/prometheus/README.md) |
+| **监控看板与告警排障** | [监控看板使用指南](prometheus/monitoring-dashboard-guide.md) | [Prometheus 指标抓取与告警配置](../deploy/prometheus/README.md) |
 | **研发对接 API / 编写 Workspace YAML** | [API-Server 接口手册](reference/api_manual.md) | [Workspace CRD 配置手册](reference/workspace_user_manual.md) |
 | **网络架构评审 / 出入站排查** | [入站流量路径与压力分析](architecture/network_flow_external_to_pod.md) | [统一出站白名单架构说明](architecture/network_flow_pod_to_external.md) |
 | **存储底座选型与 OSS 原理** | [存储方案定版结论（权威）](architecture/storage_plan.md) | [OSS 存储运行期四组件详解](architecture/oss_storage_architecture.md) |
@@ -90,7 +91,6 @@ docs/
 | 文档 | 类型 | 核心内容摘要 | 状态 |
 | :--- | :--- | :--- | :--- |
 | [offline_deployment_guide.md](runbooks/offline_deployment_guide.md) | 离线全量部署 SOP | Air-Gapped 自建 K8s 集群从零打包、镜像导入、OSS CSI、Ingress、出站代理、网关、监控与验收全流程 | 生效中 |
-| [monitoring-dashboard-guide.md](runbooks/monitoring-dashboard-guide.md) | 监控看板使用指南 | Operator / Gateway 看板逐项含义、指标字典、告警线与 3 分钟排障顺序 | 生效中 |
 | [workspace-nonroot-migration.md](runbooks/workspace-nonroot-migration.md) | 专项迁移 Runbook | Workspace 非 Root 化（UID/GID `10001`）切换发布顺序、存量 PV/PVC 重建铁律与回滚步骤 | 生效中 |
 
 #### 4.2 单次版本投产与历史指令（`runbooks/releases/`）
@@ -104,7 +104,17 @@ docs/
 
 ---
 
-### 五、合规与开源许可证材料（`egress-licenses/`）
+### 五、监控与告警（`prometheus/`）
+
+> **性质**：运维观测手册。用于理解监控指标、配置告警与值班排障。
+
+| 文档 | 类型 | 核心内容摘要 | 状态 |
+| :--- | :--- | :--- | :--- |
+| [monitoring-dashboard-guide.md](prometheus/monitoring-dashboard-guide.md) | 监控看板使用指南 | Operator / Gateway 看板逐项含义、指标字典、告警线与 3 分钟排障顺序 | 生效中 |
+
+---
+
+### 六、合规与开源许可证材料（`egress-licenses/`）
 
 > **性质**：非技术文档，面向镜像发布前法务与开源许可证合规审计。
 
