@@ -13,7 +13,7 @@
 > - 同步器与状态回报：`cmd/egress-sync/main.go`、`internal/egress/sync.go`、`status.go`
 > - 部署清单：`deploy/production-egress/egress-install.production.yaml`
 >
-> 投产操作步骤见 [egress-production-runbook.md](egress-production-runbook.md)；本文只讲原理，不含操作命令。
+> 投产操作步骤见 [egress-production-runbook.md](../runbooks/releases/egress-production-runbook.md)；本文只讲原理，不含操作命令。
 
 ---
 
@@ -470,7 +470,7 @@ stateDiagram-v2
     end note
 ```
 
-（模式语义：`docs/egress-production-runbook.md` §1.3；unrestricted 的标签隔离：
+（模式语义：`docs/runbooks/releases/egress-production-runbook.md` §1.3；unrestricted 的标签隔离：
 `internal/controller/egress.go:45-49`——allow-all 策略只选 `unrestricted-v1` 标签的新 Pod，不会选中旧 envoy-v1 Pod 造成叠加放行。）
 
 ---
@@ -538,7 +538,7 @@ stateDiagram-v2
 ## 附录 B：本文与其他文档的边界
 
 - **入站（南北向）**：外部用户 → Pod，见 [network_flow_external_to_pod.md](network_flow_external_to_pod.md)。
-- **投产操作**（备份、镜像导入、11 步执行、回退）：[egress-production-runbook.md](egress-production-runbook.md)。
+- **投产操作**（备份、镜像导入、11 步执行、回退）：[egress-production-runbook.md](../runbooks/releases/egress-production-runbook.md)。
 - 历史开发交接文档（egress-mode-design / egress-envoy-handover / egress-envoy-progress）已于 2026-11-16 清理；
   本文引用的其内容（透明拦截方案取舍、r2 修复、IPv6 拒绝语义）已内联至正文，出处标记仅作历史溯源。
-- **平台整体部署**（OSS 存储、Ingress、Kata）：[offline_deployment_guide.md](offline_deployment_guide.md)。
+- **平台整体部署**（OSS 存储、Ingress、Kata）：[offline_deployment_guide.md](../runbooks/offline_deployment_guide.md)。

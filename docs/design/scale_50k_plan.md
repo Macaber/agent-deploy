@@ -1,9 +1,9 @@
 # 5万+ 存量 & 2,000~5,000 并发在线 Workspace 系统改造执行方案
 
 > **适用读者**：项目负责人及后续负责具体编码实施的 AI 智能体（Agent）。  
-> **当前代码基线**：`workspace-operator:v1.0.45`（`2C / 4Gi`, `GOMEMLIMIT=3200MiB`, `EGRESS_ENABLED=true` 已写入 [install.yaml](../deploy/install.yaml) 作为现网默认路径，已合入 `feature-egress-broadcast-pacing` 与 **任务包 A** `fc599c23`）+ `api-server`（已合入 **任务包 D** `edaab1a3`，部署模板调整为 3 副本 × `4C / 4Gi`, `GOMEMLIMIT=3200MiB`）。  
+> **当前代码基线**：`workspace-operator:v1.0.45`（`2C / 4Gi`, `GOMEMLIMIT=3200MiB`, `EGRESS_ENABLED=true` 已写入 [install.yaml](../../deploy/install.yaml) 作为现网默认路径，已合入 `feature-egress-broadcast-pacing` 与 **任务包 A** `fc599c23`）+ `api-server`（已合入 **任务包 D** `edaab1a3`，部署模板调整为 3 副本 × `4C / 4Gi`, `GOMEMLIMIT=3200MiB`）。  
 > **目标规模**：集群存量 `50,000+` Workspace（约 `45,000~48,000` 处于 `Sleeping` / `Stopped` 状态），同时在线 `2,000~5,000` 个 `Running` Workspace，早高峰瞬时并发创建 / 唤醒请求 `500~1,000` 次。
-> **当前改造进度**：✅ 任务包 A（`fc599c23`）、✅ 任务包 D（`edaab1a3`）已完成；🟡 任务包 B（Phase 1 代码已落地于 `feat/workspace-gateway-xjw`，见 [workspace_gateway_design.md](./workspace_gateway_design.md)，待 Phase 0 止血后部署灰度）、🟡 任务包 E（部分已合入，剩余项待完成）；⬜ 任务包 C / F / G 待实施。
+> **当前改造进度**：✅ 任务包 A（`fc599c23`）、✅ 任务包 D（`edaab1a3`）已完成；🟡 任务包 B（Phase 1 代码已落地于 `feat/workspace-gateway-xjw`，见 [workspace_gateway_design.md](workspace_gateway_design.md)，待 Phase 0 止血后部署灰度）、🟡 任务包 E（部分已合入，剩余项待完成）；⬜ 任务包 C / F / G 待实施。
 
 ---
 
@@ -16,12 +16,12 @@
 | 瓶颈维度 | 当前代码/配置现状 | 5 万存量 + 2,000~5,000 在线下的量化后果 |
 | :--- | :--- | :--- |
 | **etcd / K8s 对象爆炸** | 1 个 Workspace 常驻 8~10 个持久化对象（Workspace CR + Deployment + 1~3 RS + Service + EndpointSlice + Ingress + PVC + PV） | 50,000 存量 ≈ **400,000 ~ 500,000 个 K8s 对象**，直接击穿单集群 etcd 容量（默认 2GiB~8GiB）、APIServer Watch 缓存内存与 `kube-controller-manager` GC 吞吐 |
-| **Service ClusterIP 池枯竭** | [workspace_controller.go](../internal/controller/workspace_controller.go#L1468-L1534) 为每个 Workspace 永久保留 1 个 `ClusterIP` Service | 标准 `/16` Service CIDR 仅有 **65,534 个 IP**；50,000 个常驻 Service（即使 4.5 万个是 0 副本休眠态）直接耗尽集群 ClusterIP 池，其他服务无法创建 |
-| **Ingress-Nginx 配置膨胀与 OOM** | [workspace_controller.go](../internal/controller/workspace_controller.go#L1536-L1647) 独立创建 `<wsName>-ingress` 且 `proxy-read-timeout: 86400`；[ingress-deploy.yaml](../deploy/ingress-deploy.yaml#L416-L515) 仅 2 副本 × 2Gi | 50,000 个独立 Ingress 生成上百 MB `nginx.conf`；频繁新建/变更触发连续 `nginx -s reload`，2,000~5,000 条长连接（WebIDE/WebSocket/SSE）无法及时排空，老 Worker 堆积必 OOM 并引发全员断连 |
+| **Service ClusterIP 池枯竭** | [workspace_controller.go](../../internal/controller/workspace_controller.go#L1468-L1534) 为每个 Workspace 永久保留 1 个 `ClusterIP` Service | 标准 `/16` Service CIDR 仅有 **65,534 个 IP**；50,000 个常驻 Service（即使 4.5 万个是 0 副本休眠态）直接耗尽集群 ClusterIP 池，其他服务无法创建 |
+| **Ingress-Nginx 配置膨胀与 OOM** | [workspace_controller.go](../../internal/controller/workspace_controller.go#L1536-L1647) 独立创建 `<wsName>-ingress` 且 `proxy-read-timeout: 86400`；[ingress-deploy.yaml](../../deploy/ingress-deploy.yaml#L416-L515) 仅 2 副本 × 2Gi | 50,000 个独立 Ingress 生成上百 MB `nginx.conf`；频繁新建/变更触发连续 `nginx -s reload`，2,000~5,000 条长连接（WebIDE/WebSocket/SSE）无法及时排空，老 Worker 堆积必 OOM 并引发全员断连 |
 | **Controller 冷启动直连 APIServer 点读风暴** | ✅ **任务包 A（`fc599c23`）已解决**：恢复 SC 缓存、裁剪 Pod 缓存、休眠短路、`spec-hash` 免直连读、消除重复 PVC Get、探针与抖动调优 | 原 250,000+ 次直连点读风暴与 14 分钟冷启动排队瓶颈已消除 |
 | **API-Server 内存、带宽与同步阻塞** | ✅ **任务包 D（`edaab1a3`）已解决**：探活连接复用与超时直连修复、异步 202 + SSE、`workspaceCache` 裁剪/懒序列化/服务端分页与 gzip、Portal 服务端分页 + `<RunningDuration>`、`batch-restart` 解除 5,000 截断与 gzip/分片持久化 + 并发限速 | 5 万级分页实测 P99 `2.28ms`、探活连接复用率 `97.4%`、5 万目标 `batch-restart` ConfigMap 约 `240 KiB` |
-| **OSS + ossfs 1.0 存储与 Pod 翻倍** | [workspace_controller.go](../internal/controller/workspace_controller.go#L585-L689) 单 OSS Bucket + 每卷 1 个伴生 FUSE Pod（ReadinessProbe `TimeoutSeconds` 已在任务包 A 放宽至 5s，`PeriodSeconds` 保持 2s） | 2,000~5,000 在线 = **4,000~10,000 运行中 Pod**；单 OSS Bucket 极易触发 `503 SlowDown`；50,000 静默 PV + 50,000 PVC = 100,000 存储对象永久滞留 etcd |
-| **Unified Egress（`EGRESS_ENABLED=true` 已为现网默认路径）** | 🟡 已合入 `broadcastPacer`（[egress_broadcast.go](../internal/controller/egress_broadcast.go)）、`migrationCleanupDone` + Pod 标签筛选（[egress.go](../internal/controller/egress.go#L194-L256)）以及 `RememberConfiguration` 先读缓存（`fc599c23`）；**仍待任务包 E 完成**：未收敛期 30 并发深拷贝 `DeploymentList`、同模式/休眠态无效广播、`requireLoadedProxy` 无缓存直连、[egress_status.go](../cmd/api-server/egress_status.go#L80-L138) 每 5s 直连全量拉 3 张表、生产版 Envoy 仅单节点 2 副本 × `512Mi` | 冷启动或模式切换时仍有并发大列表拷贝与 5 万级广播队列积压；打开出站页每 5s 打爆 APIServer；生产版 2 副本 `512Mi` Envoy 单点且容量不足 |
+| **OSS + ossfs 1.0 存储与 Pod 翻倍** | [workspace_controller.go](../../internal/controller/workspace_controller.go#L585-L689) 单 OSS Bucket + 每卷 1 个伴生 FUSE Pod（ReadinessProbe `TimeoutSeconds` 已在任务包 A 放宽至 5s，`PeriodSeconds` 保持 2s） | 2,000~5,000 在线 = **4,000~10,000 运行中 Pod**；单 OSS Bucket 极易触发 `503 SlowDown`；50,000 静默 PV + 50,000 PVC = 100,000 存储对象永久滞留 etcd |
+| **Unified Egress（`EGRESS_ENABLED=true` 已为现网默认路径）** | 🟡 已合入 `broadcastPacer`（[egress_broadcast.go](../../internal/controller/egress_broadcast.go)）、`migrationCleanupDone` + Pod 标签筛选（[egress.go](../../internal/controller/egress.go#L194-L256)）以及 `RememberConfiguration` 先读缓存（`fc599c23`）；**仍待任务包 E 完成**：未收敛期 30 并发深拷贝 `DeploymentList`、同模式/休眠态无效广播、`requireLoadedProxy` 无缓存直连、[egress_status.go](../../cmd/api-server/egress_status.go#L80-L138) 每 5s 直连全量拉 3 张表、生产版 Envoy 仅单节点 2 副本 × `512Mi` | 冷启动或模式切换时仍有并发大列表拷贝与 5 万级广播队列积压；打开出站页每 5s 打爆 APIServer；生产版 2 副本 `512Mi` Envoy 单点且容量不足 |
 
 ### 2. 改造前后 K8s 资源对象规模对比（50,000 存量 + 5,000 在线）
 
@@ -47,12 +47,12 @@
 
 - **目标与边界**：在不改变外部资源模型的前提下，消除稳态和冷启动期间对 APIServer 的无谓直连请求、削减 Informer 内存并修复群体唤醒/删除时的放大效应。
 - **涉及文件与核心符号**：
-  - [cmd/main.go](../cmd/main.go) (`newCacheOptions`, `newClientOptions`, `stripPodForCache`, `stripDeploymentForCache`)
-  - [internal/controller/workspace_controller.go](../internal/controller/workspace_controller.go) (`reconcile`, `canShortCircuitIdleWorkspace`, `reconcilePVC`, `reconcileDeployment`, `computeDeploymentSpecHash`, `resolveRunAsUser`, `volumeBlocksRunAsUser`, `maybeDeleteSharedNetworkPolicy`, `syncActiveInstances`, `getReadinessProbe`, `idleTimeoutJitter`, `workspaceRevisionHistoryLimit`)
-  - [internal/controller/metrics.go](../internal/controller/metrics.go) (`workspacePhaseTracker`)
-  - [internal/controller/workspace_scale_a_test.go](../internal/controller/workspace_scale_a_test.go)（验收单测）
+  - [cmd/main.go](../../cmd/main.go) (`newCacheOptions`, `newClientOptions`, `stripPodForCache`, `stripDeploymentForCache`)
+  - [internal/controller/workspace_controller.go](../../internal/controller/workspace_controller.go) (`reconcile`, `canShortCircuitIdleWorkspace`, `reconcilePVC`, `reconcileDeployment`, `computeDeploymentSpecHash`, `resolveRunAsUser`, `volumeBlocksRunAsUser`, `maybeDeleteSharedNetworkPolicy`, `syncActiveInstances`, `getReadinessProbe`, `idleTimeoutJitter`, `workspaceRevisionHistoryLimit`)
+  - [internal/controller/metrics.go](../../internal/controller/metrics.go) (`workspacePhaseTracker`)
+  - [internal/controller/workspace_scale_a_test.go](../../internal/controller/workspace_scale_a_test.go)（验收单测）
 - **详细实现设计**：
-  - [x] 1. **恢复 `StorageClass` 缓存**：从 [cmd/main.go](../cmd/main.go) 的 `DisableFor` 中移除 `&storagev1.StorageClass{}`（集群级仅数个对象，内存忽略不计），彻底消灭每轮 50,000 次直连 `StorageClass` Get/List。
+  - [x] 1. **恢复 `StorageClass` 缓存**：从 [cmd/main.go](../../cmd/main.go) 的 `DisableFor` 中移除 `&storagev1.StorageClass{}`（集群级仅数个对象，内存忽略不计），彻底消灭每轮 50,000 次直连 `StorageClass` Get/List。
   - [x] 2. **裁剪 `Pod` Informer 缓存对象**：在 `newCacheOptions()` 中为 `&corev1.Pod{}` 增加 `Transform: stripPodForCache`，仅保留 `ObjectMeta`（清除 `ManagedFields` 与非必要大 Annotations）、`Status.Phase`、`Status.PodIP`、`Status.StartTime`、`DeletionTimestamp` 和标签，剥离 `Spec` 与冗长 `ContainerStatuses`。
   - [x] 3. **休眠 / 停止态（`desiredReplicas == 0`）稳态短路**：在 `reconcile` 中，若目标应为 `0` 副本，且缓存中的 Deployment 已是 `0` 副本（或已删除）、`ws.Status.Phase` 已收敛为 `WorkspaceSleeping` / `WorkspaceStopped`、且 `ws.Status.PVCName != ""`（以及非禁用模式下 `Endpoint` 已存在），**直接短路跳过 `reconcilePVC` / `reconcileService` / `reconcileIngress`**，做到 **0 次 APIServer 直连调用**。
   - [x] 4. **Deployment `spec-hash` 缓存比对免直连读（已与 `EGRESS_ENABLED=true` 解耦）**：
@@ -72,7 +72,7 @@
   - `spec-hash` 必须覆盖所有影响 Pod 模板的字段（含 `DefaultRunAsUser`、Egress 模式结果、Env、VolumeMounts、Probes、SecurityContext），并保证 `EGRESS_ENABLED=true` 下稳态活跃调谐同样满足 APIServer **0 写请求 / 0 uncached 读**。
 - **验收标准**：
   - [x] `make manifests generate fmt vet && make test` 全部通过；
-  - [x] 新增单测覆盖（[workspace_scale_a_test.go](../internal/controller/workspace_scale_a_test.go)）：`spec-hash` 一致时 zero uncached Get、休眠稳态零外部读取、`resolveRunAsUser` 不重复 Get PVC、`IdleTimeout` jitter 有界。
+  - [x] 新增单测覆盖（[workspace_scale_a_test.go](../../internal/controller/workspace_scale_a_test.go)）：`spec-hash` 一致时 zero uncached Get、休眠稳态零外部读取、`resolveRunAsUser` 不重复 Get PVC、`IdleTimeout` jitter 有界。
 - **前置依赖**：无。
 
 ---
@@ -80,14 +80,14 @@
 ### 🟡 任务包 B（P0 · Phase 1 代码已落地，待部署灰度）：废除单 Workspace 独立 Ingress + 按需/去 Service 化（路由层重构）
 
 - **目标与边界**：彻底消除单 Workspace 独立 Ingress 引发的 `nginx.conf` 膨胀、`nginx -s reload` OOM 与 admission webhook `nginx -t` 10s 超时；解除 50,000 Service 耗尽 `/16` ClusterIP 池的死结。
-- **当前进度**：设计已定稿 [workspace_gateway_design.md](./workspace_gateway_design.md)，Phase 1 代码已在 `feat/workspace-gateway-xjw` 落地并通过单测（网关覆盖率约 60%，Operator envtest 全过），以下工程项按该文档 §四 分阶段推进：
+- **当前进度**：设计已定稿 [workspace_gateway_design.md](workspace_gateway_design.md)，Phase 1 代码已在 `feat/workspace-gateway-xjw` 落地并通过单测（网关覆盖率约 60%，Operator envtest 全过），以下工程项按该文档 §四 分阶段推进：
 - **涉及文件与组件**：
-  - 新增 [`cmd/workspace-gateway/`](../cmd/workspace-gateway/)：纯 Go 统一入口网关（`router.go` 路由表快照、`source.go` EndpointSlice / Pod 双数据源 informer、`proxy.go` 反向代理与限流、`metrics.go`）。
-  - 新增 [`deploy/workspace-gateway-deploy.yaml`](../deploy/workspace-gateway-deploy.yaml)：Deployment（4 副本、跨节点）、Service（含 `metrics` 端口供 Prometheus 发现）、PDB、只读 RBAC，以及 1 条静态泛域名 Ingress `workspace-unified-wildcard-ingress`。
-  - 新增存量 Ingress 清理 / 重建工具 [`cmd/workspace-gateway-cleanup/`](../cmd/workspace-gateway-cleanup/)（`--delete` / `--rebuild`，令牌桶限速、分波、dry-run、回滚强制 `--workspace-domain`）。
-  - [internal/controller/workspace_controller.go](../internal/controller/workspace_controller.go) (`reconcileIngress`；`workspacePredicate` 放行统一网关注解变化；Ingress 规格抽到 [workspace_ingress.go](../internal/controller/workspace_ingress.go) 与清理工具共用) 与 [cmd/main.go](../cmd/main.go)（新增开关参数）。
-  - [deploy/ingress-deploy.yaml](../deploy/ingress-deploy.yaml)（`worker-shutdown-timeout`、资源配置）。
-  - 监控接入：[deploy/prometheus/prometheus-scrape.yaml](../deploy/prometheus/prometheus-scrape.yaml) 的 `workspace-gateway` job 与 [servicemonitor-workspace-gateway.yaml](../deploy/prometheus/servicemonitor-workspace-gateway.yaml)；离线镜像用 `make workspace-gateway-image VERSION=<v>`。
+  - 新增 [`cmd/workspace-gateway/`](../../cmd/workspace-gateway/)：纯 Go 统一入口网关（`router.go` 路由表快照、`source.go` EndpointSlice / Pod 双数据源 informer、`proxy.go` 反向代理与限流、`metrics.go`）。
+  - 新增 [`deploy/workspace-gateway-deploy.yaml`](../../deploy/workspace-gateway-deploy.yaml)：Deployment（4 副本、跨节点）、Service（含 `metrics` 端口供 Prometheus 发现）、PDB、只读 RBAC，以及 1 条静态泛域名 Ingress `workspace-unified-wildcard-ingress`。
+  - 新增存量 Ingress 清理 / 重建工具 [`cmd/workspace-gateway-cleanup/`](../../cmd/workspace-gateway-cleanup/)（`--delete` / `--rebuild`，令牌桶限速、分波、dry-run、回滚强制 `--workspace-domain`）。
+  - [internal/controller/workspace_controller.go](../../internal/controller/workspace_controller.go) (`reconcileIngress`；`workspacePredicate` 放行统一网关注解变化；Ingress 规格抽到 [workspace_ingress.go](../../internal/controller/workspace_ingress.go) 与清理工具共用) 与 [cmd/main.go](../../cmd/main.go)（新增开关参数）。
+  - [deploy/ingress-deploy.yaml](../../deploy/ingress-deploy.yaml)（`worker-shutdown-timeout`、资源配置）。
+  - 监控接入：[deploy/prometheus/prometheus-scrape.yaml](../../deploy/prometheus/prometheus-scrape.yaml) 的 `workspace-gateway` job 与 [servicemonitor-workspace-gateway.yaml](../../deploy/prometheus/servicemonitor-workspace-gateway.yaml)；离线镜像用 `make workspace-gateway-image VERSION=<v>`。
 - **详细实现设计（以设计文档为准，此处只列工程项）**：
   - [ ] 0. **Phase 0 止血（硬前提）**：处理 `ingress-nginx-admission` webhook 10s 超时（`failurePolicy: Fail` 时连泛域名 Ingress 都会被拒绝），配置 `worker-shutdown-timeout`。验收：手动创建一个测试 Ingress 成功。
   - [x] 1. **Phase 1 · 网关**（代码 `4e9a202` + 复审修复 `56be599`）：`cmd/workspace-gateway`，默认 `--backend-source=endpointslice`（读现有 Service 的 EndpointSlice，直连 PodIP，存量 Service 不动）；按 `Host` 解析 `<wsName>`；不存在返 404、未就绪返 `503 + Retry-After`、不返回 401/403；按 wsName 限并发连接；Owner/Cookie 校验先观测后强制；readiness 等路由表发布；WS/SSE 零缓冲。
@@ -95,10 +95,10 @@
   - [ ] 3. **Phase 1 · 灰度与存量迁移**：泛域名 Ingress 利用 nginx 精确匹配优先实现零影响部署 → annotation 单用户灰度 → 新用户全量 → 存量 `<ws>-ingress` 分波限速清理（每波约 2,000 个、间隔 5 分钟、先休眠后在线、低峰执行）。
   - [ ] 4. **Phase 2 · 去 Service 化**：确认无旁路直连 `<ws>-svc` 后，网关切 `--backend-source=pod`，再开启 `--disable-per-workspace-service` 并限速清理存量 Service（先清 Ingress 再清 Service）；若有旁路依赖则退回仅活跃态 Headless Service。
 - **注意事项**：
-  - api-server 的 [probeWorkspaceViaIngress](../cmd/api-server/main.go) 探活与唤醒链路都经过网关（`doSingleProbe` 把 401/403 视为就绪），网关状态码契约必须按设计文档 §2.3 实现并用单测锁定；网关不可用会表现为唤醒卡住。
+  - api-server 的 [probeWorkspaceViaIngress](../../cmd/api-server/main.go) 探活与唤醒链路都经过网关（`doSingleProbe` 把 401/403 视为就绪），网关状态码契约必须按设计文档 §2.3 实现并用单测锁定；网关不可用会表现为唤醒卡住。
   - 网关 Pod **禁止**携带 `app.kubernetes.io/managed-by=workspace-operator` 与 `workspace.bocom.io/egress-version` 标签，否则会被 Workspace 出站 NetworkPolicy 拦截（UAT 已实测）。
   - 全量回滚时休眠态 Workspace 因任务包 A 的休眠短路不会被 Operator 重建 Ingress，需用清理工具 `--rebuild`。
-- **验收标准**：见 [workspace_gateway_design.md](./workspace_gateway_design.md) §6.1。
+- **验收标准**：见 [workspace_gateway_design.md](workspace_gateway_design.md) §6.1。
 - **前置依赖**：Phase 0 完成；实施前核实项见设计文档 §6.2 / §6.3。
 
 ---
@@ -107,9 +107,9 @@
 
 - **目标与边界**：消除 45,000+ 个休眠中 Workspace 在 etcd 里滞留的 `Deployment` 和 `ReplicaSet`（共计 90,000~140,000 个无效控制面对象），以及 `kube-controller-manager` Deployment/RS 控制循环的无效内存开销。
 - **涉及文件与核心符号**：
-  - [internal/controller/workspace_controller.go](../internal/controller/workspace_controller.go) (`reconcileDeployment`, `SetupWithManager`, `deploymentPredicate`)
-  - [api/v1alpha1/workspace_types.go](../api/v1alpha1/workspace_types.go) (`WorkspaceStatus` 可选补充 `PodIP` 字段)
-  - 参考现有评估文档：[bare_pod_orchestration_evaluation.md](./bare_pod_orchestration_evaluation.md)
+  - [internal/controller/workspace_controller.go](../../internal/controller/workspace_controller.go) (`reconcileDeployment`, `SetupWithManager`, `deploymentPredicate`)
+  - [api/v1alpha1/workspace_types.go](../../api/v1alpha1/workspace_types.go) (`WorkspaceStatus` 可选补充 `PodIP` 字段)
+  - 参考现有评估文档：[bare_pod_orchestration_evaluation.md](bare_pod_orchestration_evaluation.md)
 - **详细实现设计（二选一，建议先落地 C1 或直接一步到位 C2）**：
   - [ ] **方案 C1（低风险，休眠回收 Deployment）**：
     - 在 `reconcileDeployment` 中，当 `desiredReplicas == 0` 时，不保留 `Replicas=0` 的空 Deployment，而是直接 `Delete` `<wsName>-deploy`（K8s GC 自动清理其关联的所有 `ReplicaSet`）；
@@ -120,7 +120,7 @@
     - 在线时创建一个带 OwnerReference 的单 Pod（Pod 命名可基于 PodTemplate hash 或固定 `<wsName>-pod` 在重建前先删旧再建），并把 `pod.Status.PodIP` 同步写入 `ws.Status.PodIP`（供任务包 B 的 B1 网关直接转发）；
     - 休眠/停止时直接删除 Pod；若容器意外退出（`PodSucceeded` / `PodFailed`）由 Controller Watch 事件触发重建。
 - **注意事项**：
-  - 若采用方案 C2，需要同步检查 `api-server` 中 [egress_status.go](../cmd/api-server/egress_status.go) 和 RBAC（[config/rbac/role.yaml](../config/rbac/role.yaml) 需通过 `make manifests` 重新生成，确保包含 Pods `create/delete/patch` 权限）。
+  - 若采用方案 C2，需要同步检查 `api-server` 中 [egress_status.go](../../cmd/api-server/egress_status.go) 和 RBAC（[config/rbac/role.yaml](../../config/rbac/role.yaml) 需通过 `make manifests` 重新生成，确保包含 Pods `create/delete/patch` 权限）。
   - 方案 C1/C2 切换涉及存量平滑迁移：Controller 需兼容清理旧 `<wsName>-deploy`。
 - **验收标准**：
   - [ ] 50,000 存量 + 5,000 在线时，全集群 `Deployment + ReplicaSet` 总数从 `100,000+` 降至 `≤ 5,000`（C1）或 `0`（C2）；
@@ -133,13 +133,13 @@
 
 - **目标与边界**：解决 `api-server` 在 50,000 存量下 Informer 重建 GC 抖动、前端全量拉取慢、早高峰并发唤醒阻塞及连接泄漏、`batch-restart` 硬截断 5,000 且撞破 ConfigMap `1MiB` 上限的问题。
 - **涉及文件与核心符号**：
-  - [cmd/api-server/main.go](../cmd/api-server/main.go) (`newProbeTransport`, `probeHTTPClient`, `doSingleProbe`, `pollWorkspaceRunning`, `getWorkspaceHandlerWithCache`, `workspaceStatusHandler`, `workspaceEventsHandler`, `workspaceStatsHandler`, `exportOAHandler`, `updateExistingWorkspace`, `wakeupWorkspaceHandler`, `listWorkspacesHandler`)
-  - [cmd/api-server/gzip.go](../cmd/api-server/gzip.go) (`gzipMiddleware`)
-  - [cmd/api-server/workspace_cache.go](../cmd/api-server/workspace_cache.go) (`startWorkspaceCache`, `stripWorkspaceForCache`, `upsert`, `subscribe`, `buildSnapshot`, `queryPage`, `legacyAllJSON`, `statsFor`)
-  - [cmd/api-server/batch_restart.go](../cmd/api-server/batch_restart.go) (`saveBatchDoc`, `readBatchMeta`, `batchTick`, `enumerateBatchTargets`, `runConcurrentJobs`, `rateLimiter`)
-  - [cmd/api-server/scale_d_test.go](../cmd/api-server/scale_d_test.go)（验收单测）
-  - [web/portal/src/lib/api.ts](../web/portal/src/lib/api.ts), [web/portal/src/store.ts](../web/portal/src/store.ts), [web/portal/src/components/header.tsx](../web/portal/src/components/header.tsx), [web/portal/src/components/directory/directory-view.tsx](../web/portal/src/components/directory/directory-view.tsx), [web/portal/src/components/directory/running-duration.tsx](../web/portal/src/components/directory/running-duration.tsx)
-  - [deploy/api-server-deploy.yaml](../deploy/api-server-deploy.yaml)
+  - [cmd/api-server/main.go](../../cmd/api-server/main.go) (`newProbeTransport`, `probeHTTPClient`, `doSingleProbe`, `pollWorkspaceRunning`, `getWorkspaceHandlerWithCache`, `workspaceStatusHandler`, `workspaceEventsHandler`, `workspaceStatsHandler`, `exportOAHandler`, `updateExistingWorkspace`, `wakeupWorkspaceHandler`, `listWorkspacesHandler`)
+  - [cmd/api-server/gzip.go](../../cmd/api-server/gzip.go) (`gzipMiddleware`)
+  - [cmd/api-server/workspace_cache.go](../../cmd/api-server/workspace_cache.go) (`startWorkspaceCache`, `stripWorkspaceForCache`, `upsert`, `subscribe`, `buildSnapshot`, `queryPage`, `legacyAllJSON`, `statsFor`)
+  - [cmd/api-server/batch_restart.go](../../cmd/api-server/batch_restart.go) (`saveBatchDoc`, `readBatchMeta`, `batchTick`, `enumerateBatchTargets`, `runConcurrentJobs`, `rateLimiter`)
+  - [cmd/api-server/scale_d_test.go](../../cmd/api-server/scale_d_test.go)（验收单测）
+  - [web/portal/src/lib/api.ts](../../web/portal/src/lib/api.ts), [web/portal/src/store.ts](../../web/portal/src/store.ts), [web/portal/src/components/header.tsx](../../web/portal/src/components/header.tsx), [web/portal/src/components/directory/directory-view.tsx](../../web/portal/src/components/directory/directory-view.tsx), [web/portal/src/components/directory/running-duration.tsx](../../web/portal/src/components/directory/running-duration.tsx)
+  - [deploy/api-server-deploy.yaml](../../deploy/api-server-deploy.yaml)
 - **详细实现设计**：
   - [x] 1. **立即修复探活连接泄漏与超时兜底 Bug**：
      - 为 `probeHTTPClient` 配置独立 `http.Transport`（`MaxIdleConns: 500`, `MaxIdleConnsPerHost: 200`, `IdleConnTimeout: 90s`）；
@@ -155,14 +155,14 @@
      - **废除 `buildSnapshot` 每次全量 `json.Marshal(snap.all)`**，改为 `legacyAllJSON()`（`sync.Once` 懒序列化）；
      - 新增 `filter`/`phase`（`running`/`idle`/`failed`）与 `search` 关键词服务端过滤（零分配 `containsFoldASCII` + 零中间切片 `queryPage`），新增 `GET /api/workspaces/stats?namespace=xxx` $O(1)$ 聚合统计与 `GET /api/workspaces/export-oa` 服务端导出接口；
      - HTTP Router 外层挂载 `gzipMiddleware` 响应压缩中间件（跳过 SSE 与 `204`/`304`）。
-  - [x] 4. **Portal 前端改造（[directory-view.tsx](../web/portal/src/components/directory/directory-view.tsx) 等）**：
-     - 目录页改为**纯服务端分页**：请求 `GET /api/workspaces?namespace=...&page=...&pageSize=50&filter=...&search=...` + `GET /api/workspaces/stats?namespace=...`，前端内存只保留当前页 50 条（同时更新 [header.tsx](../web/portal/src/components/header.tsx) 统计来源与服务端导出 OA）；
-     - 将表格中每秒更新一次“已运行时间”的单元格拆分为独立的 `<RunningDuration>` 子组件（[running-duration.tsx](../web/portal/src/components/directory/running-duration.tsx)），去掉大表格的 `motion.tr layout` 布局计算。
+  - [x] 4. **Portal 前端改造（[directory-view.tsx](../../web/portal/src/components/directory/directory-view.tsx) 等）**：
+     - 目录页改为**纯服务端分页**：请求 `GET /api/workspaces?namespace=...&page=...&pageSize=50&filter=...&search=...` + `GET /api/workspaces/stats?namespace=...`，前端内存只保留当前页 50 条（同时更新 [header.tsx](../../web/portal/src/components/header.tsx) 统计来源与服务端导出 OA）；
+     - 将表格中每秒更新一次“已运行时间”的单元格拆分为独立的 `<RunningDuration>` 子组件（[running-duration.tsx](../../web/portal/src/components/directory/running-duration.tsx)），去掉大表格的 `motion.tr layout` 布局计算。
   - [x] 5. **`batch-restart` 解除 5,000 截断与 `1MiB` ConfigMap 上限（已落地**方案 D1**）**：
      - 取消 `batchMaxItems = 5000` 硬截断；
      - 主控 ConfigMap（`formatVersion: 2`）只存任务配置、游标索引 `NextPendingIndex`、聚合计数和最近 50 条失败样例；全量精简 item 列表经 **gzip 压缩存入 `ConfigMap.BinaryData`**（5 万条实测约 `240 KiB`），超过 `800 KiB` 自动按每片 `20,000` 条拆分为 `api-server-batch-restart-shard-*` 并清理多余旧分片；`GET` 接口仅走 `readBatchMeta`；
      - `batchTick` 内批次提交与超时/到期停止改为有限并发 Worker 池（默认 `16` 并发 + `50 QPS` 限速器，支持 `BATCH_RESTART_CONCURRENCY`/`BATCH_RESTART_QPS` 调优）。
-  - [x] 6. **`api-server` 部署扩容**：[deploy/api-server-deploy.yaml](../deploy/api-server-deploy.yaml) 调整为 `3` 副本，单副本 `requests: 500m/1Gi, limits: 4C/4Gi`，注入 `GOMEMLIMIT=3200MiB`，并补齐分片 ConfigMap RBAC；已重新构建打包 [cmd/api-server/portal.html](../cmd/api-server/portal.html)。
+  - [x] 6. **`api-server` 部署扩容**：[deploy/api-server-deploy.yaml](../../deploy/api-server-deploy.yaml) 调整为 `3` 副本，单副本 `requests: 500m/1Gi, limits: 4C/4Gi`，注入 `GOMEMLIMIT=3200MiB`，并补齐分片 ConfigMap RBAC；已重新构建打包 [cmd/api-server/portal.html](../../cmd/api-server/portal.html)。
 - **验收标准**：
   - [x] 50,000 条模拟数据下：`GET /api/workspaces?page=1&pageSize=50` 实测 `P99 = 2.28ms`（< 20ms），连续压测 5 万次堆内存无上涨（`-32.51MB`）；
   - [x] Portal 构建成功且 `go test -v -race ./cmd/api-server/...` 全量通过；
@@ -176,13 +176,13 @@
 
 - **目标与边界**：现网 `install.yaml` 已默认开启 `EGRESS_ENABLED=true`。本任务包旨在消除现有实现中残留的并发大列表拷贝、无意义 `Create` 写放大、5 万级广播入队与 `/api/egress/status` 打爆 APIServer 的隐患，并将 Envoy 代理数据面升级至可承载 2,000~5,000 在线的水平扩展架构。
 - **涉及文件与核心符号**：
-  - [internal/controller/egress.go](../internal/controller/egress.go) (`cleanupUnusedEgressPolicies`, `prepareEgressConfig`, `requireLoadedProxy`, `readOrInitializeEgress`)
-  - [internal/controller/egress_broadcast.go](../internal/controller/egress_broadcast.go) (`broadcastPacer`, `egressConfigBroadcastHandler`, `netpolBroadcastHandler`)
-  - [internal/controller/workspace_controller.go](../internal/controller/workspace_controller.go) (`sharedNetpolPredicate`, `reconcileNetworkPolicy`, `migrationCleanupDone`)
-  - [internal/egress/store.go](../internal/egress/store.go) (`RememberConfiguration`)
-  - [internal/egress/envoy.go](../internal/egress/envoy.go) (`Bootstrap`)
-  - [cmd/api-server/egress_status.go](../cmd/api-server/egress_status.go) (`egressStatusHandler`, `observeEgressMigration`)
-  - [deploy/production-egress/egress-install.production.yaml](../deploy/production-egress/egress-install.production.yaml)
+  - [internal/controller/egress.go](../../internal/controller/egress.go) (`cleanupUnusedEgressPolicies`, `prepareEgressConfig`, `requireLoadedProxy`, `readOrInitializeEgress`)
+  - [internal/controller/egress_broadcast.go](../../internal/controller/egress_broadcast.go) (`broadcastPacer`, `egressConfigBroadcastHandler`, `netpolBroadcastHandler`)
+  - [internal/controller/workspace_controller.go](../../internal/controller/workspace_controller.go) (`sharedNetpolPredicate`, `reconcileNetworkPolicy`, `migrationCleanupDone`)
+  - [internal/egress/store.go](../../internal/egress/store.go) (`RememberConfiguration`)
+  - [internal/egress/envoy.go](../../internal/egress/envoy.go) (`Bootstrap`)
+  - [cmd/api-server/egress_status.go](../../cmd/api-server/egress_status.go) (`egressStatusHandler`, `observeEgressMigration`)
+  - [deploy/production-egress/egress-install.production.yaml](../../deploy/production-egress/egress-install.production.yaml)
 - **当前主干进度对照**：
   - ✅ **已合入**：`broadcastPacer` 分批限速入队（500/批、间隔 2s）与 `cleanupUnusedEgressPolicies` 稳态 `migrationCleanupDone` 缓存跳过 + Pod 按标签筛选（`feature-egress-broadcast-pacing`）；`RememberConfiguration` 先读缓存再 Create（随任务包 A `fc599c23` 合入）；`deploy/egress-proxy.yaml` 已移除 `nodeSelector`（`4ba4b766`）。
   - ❌ **5 万规模下仍需本任务包完成**：未收敛期 30 并发深拷贝 `DeploymentList`、同模式/休眠态无效广播、`requireLoadedProxy` 无缓存直连、`egress_status.go` 直连全量 List、生产版 `egress-install.production.yaml` 单节点 `nodeSelector` 与 2×512Mi 容量不足、`envoy.go` `max_hosts` 扩容。
@@ -191,19 +191,19 @@
      - 抽出独立的 `EgressPolicyReconciler`（低并发，按 Namespace 维度调谐），统一负责 `ensureSharedNetworkPolicy`、`upsertEgressPolicy`（`workspace-egress-v1` / `workspace-egress-unrestricted` / `workspace-shared-ingress`）和 `cleanupUnusedEgressPolicies`（即使保留在原位置也必须补齐 per-namespace singleflight/互斥，防止冷启动/模式切换未收敛期 30 个 Worker 同时穿过 `migrationCleanupDone` 深拷贝 50,000 个 Deployment）；
      - 单个 `WorkspaceReconciler` 只读取本地缓存的当前 Egress 模式，决定 Pod 模板标签和代理环境变量，**绝不在 30 并发的 Workspace Worker 里全命名空间 List Deployment**。
   - [ ] 2. **消除无条件写操作与直连点读（部分完成）**：
-     - [x] `egress.RememberConfiguration`（[store.go](../internal/egress/store.go#L93-L108)）已改为先通过本地缓存读取 `HistoryConfigMapName` 是否存在，存在直接返回 `nil`（`fc599c23`）；
-     - [ ] `requireLoadedProxy`（[egress.go](../internal/controller/egress.go#L165-L195)）为代理就绪校验增加进程内 `2~5s` TTL 缓存，或用局部 Informer Watch `egress.Namespace()` 下的 `workspace-egress` Pod/Deployment，避免每次活跃调谐走 `uncachedReader()`。
-  - [ ] 3. **精准过滤 [egress_broadcast.go](../internal/controller/egress_broadcast.go) 广播范围，避免 5 万级无效调谐**：
+     - [x] `egress.RememberConfiguration`（[store.go](../../internal/egress/store.go#L93-L108)）已改为先通过本地缓存读取 `HistoryConfigMapName` 是否存在，存在直接返回 `nil`（`fc599c23`）；
+     - [ ] `requireLoadedProxy`（[egress.go](../../internal/controller/egress.go#L165-L195)）为代理就绪校验增加进程内 `2~5s` TTL 缓存，或用局部 Informer Watch `egress.Namespace()` 下的 `workspace-egress` Pod/Deployment，避免每次活跃调谐走 `uncachedReader()`。
+  - [ ] 3. **精准过滤 [egress_broadcast.go](../../internal/controller/egress_broadcast.go) 广播范围，避免 5 万级无效调谐**：
      - `egressConfigBroadcastHandler` 维护上一次已生效的 `Mode`：仅增删 `IPs`/`Domains`/`Services` 白名单（同模式变更）时，只唤醒 `EgressPolicyReconciler` 更新命名空间级 NetworkPolicy，**入队 0 个 Workspace**（Envoy 由 `egress-sync` 热加载 `routes.json`）；
      - 仅当发生跨模式切换（如 `legacy <-> allowlist <-> unrestricted`）时才需要滚动重建活跃 Workspace，且**跳过 `Sleeping/Stopped` 实例**（休眠态被唤醒时自然按最新配置创建），再通过 `broadcastPacer` 分批限流（避免向 workqueue 挂 50,000 个无意义定时器）；
      - `netpolBroadcastHandler` 在 `EGRESS_ENABLED=true` 时也不再把全命名空间 50,000 个 Workspace 全部入队，改为唤醒独立 `EgressPolicyReconciler` 或单个代表 Workspace（同非统一出站路径）。
-  - [ ] 4. **彻底重构 `/api/egress/status`（[egress_status.go](../cmd/api-server/egress_status.go)）**：
+  - [ ] 4. **彻底重构 `/api/egress/status`（[egress_status.go](../../cmd/api-server/egress_status.go)）**：
      - 禁止 HTTP 请求路径直连 APIServer 全量 List；
      - 在 `api-server` 后台起异步聚合协程（每 `10s` 更新一次内存快照），复用 `workspaceCache` + 轻量裁剪的 `Deployment`/`Pod` Informer，将 `Workspace × Deployment` 嵌套循环改为 `map[string]DeploymentSummary` 的 $O(1)$ 查找，只保留前 N 条（如 100 条）`pendingWorkspaces` 样本供前端展示。
   - [ ] 5. **Envoy 代理数据面高可用扩容**：
-     - 移除 [egress-install.production.yaml](../deploy/production-egress/egress-install.production.yaml#L184-L185) 中的单节点 `nodeSelector`（注：[egress-proxy.yaml](../deploy/egress-proxy.yaml) 已在 `4ba4b766` 移除）；
+     - 移除 [egress-install.production.yaml](../../deploy/production-egress/egress-install.production.yaml#L184-L185) 中的单节点 `nodeSelector`（注：[egress-proxy.yaml](../../deploy/egress-proxy.yaml) 已在 `4ba4b766` 移除）；
      - 改为多节点反亲和 + HPA（基线 `4~6` 副本，上限 `12+` 副本，单副本 `4C / 2~4Gi`，`--concurrency 4`）；
-     - [envoy.go](../internal/egress/envoy.go#L59) 的 `max_hosts` 从 `1024` 提升至 `8192`~`16384`，并确保 `egress-sync` 上报注解和探针频率在多副本下可控。
+     - [envoy.go](../../internal/egress/envoy.go#L59) 的 `max_hosts` 从 `1024` 提升至 `8192`~`16384`，并确保 `egress-sync` 上报注解和探针频率在多副本下可控。
 - **验收标准**：
   - [ ] 同模式下增删 100 条域名/IP 白名单，Workspace Reconcile 触发数 = `0`；
   - [x] `legacy` / `allowlist` 稳态下活跃 Workspace 调谐对 `HistoryConfigMapName` 的 `Create` 调用 = `0`（`fc599c23`）；
@@ -217,9 +217,9 @@
 
 - **目标与边界**：解决 50,000 静默 `PV + PVC`（100,000 个 etcd 对象）、2,000~5,000 在线产生 2,000~5,000 伴生 FUSE Pod 翻倍消耗节点资源、以及单 OSS Bucket QPS 限流（`503 SlowDown`）三大问题。
 - **涉及文件与位置**：
-  - [internal/controller/workspace_controller.go](../internal/controller/workspace_controller.go) (`reconcilePVC`)
-  - [deploy/oss/](../deploy/oss/)
-  - [storage_plan.md](./storage_plan.md)
+  - [internal/controller/workspace_controller.go](../../internal/controller/workspace_controller.go) (`reconcilePVC`)
+  - [deploy/oss/](../../deploy/oss/)
+  - [storage_plan.md](../architecture/storage_plan.md)
 - **详细实现设计**：
   - [ ] 1. **多 OSS Bucket 水平分片（必做）**：
      - 在 Operator 配置分片 StorageClass / Bucket 列表（如 `alicloud-oss-shard-0` ~ `shard-15`，对应 8~16 个独立 OSS Bucket）；
@@ -306,5 +306,5 @@ flowchart LR
 | **第 1 波（同时派 4 个）** | Agent-3：任务包 E | 🟡 部分完成 | `internal/controller/egress.go`、`internal/controller/egress_broadcast.go`、`internal/egress/`、`cmd/api-server/egress_status.go`、`deploy/production-egress/` | 中（涉及部分 `workspace_controller.go` hook 点，与 Agent-1 约定接口即可） |
 | **第 1 波（同时派 4 个）** | Agent-4：任务包 B（原型） | 🟡 设计已定稿（`ed563307`） | 新增统一网关目录或 Ingress 配置、`deploy/ingress-deploy.yaml` | 中 |
 | **第 2 波（核心重构）** | Agent-5：任务包 B 收口 + C | ⬜ 待开始 | `internal/controller/workspace_controller.go`、`api/v1alpha1/`、`config/rbac/` | 高（核心生命周期变动，需做灰度开关兼容存量） |
-| **第 2 波（并行）** | Agent-6：任务包 F | ⬜ 待开始 | `internal/controller/workspace_controller.go`（`reconcilePVC`）、`deploy/oss/`、`docs/storage_plan.md` | 中（需与运维确认存储选型） |
+| **第 2 波（并行）** | Agent-6：任务包 F | ⬜ 待开始 | `internal/controller/workspace_controller.go`（`reconcilePVC`）、`deploy/oss/`、`docs/architecture/storage_plan.md` | 中（需与运维确认存储选型） |
 | **第 3 波（整体验收）** | Agent-7：任务包 G | ⬜ 待开始 | `test/`、`deploy/` 压测脚本与基线配置 | 低 |

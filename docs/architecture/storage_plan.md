@@ -34,7 +34,7 @@
 | 位置 | 参数 | 说明 |
 | :--- | :--- | :--- |
 | `StorageClass alicloud-oss` | `fuseType: "ossfs"` | 指定 1.0 客户端；`ossfs2`、`direct` 均不使用 |
-| SC / PV | `otherOpts: "-o max_stat_cache_size=100000 -o allow_other -o uid=10001,gid=10001,umask=022"` | 1.0 参数；`uid/gid` 让 ossfs 把全部文件呈现为 10001 属主（非 root 运行必需，需与 `--default-run-as-user` 一致）；改动只对新建 PV 生效，旧 PV 见 `docs/workspace-nonroot-migration.md` |
+| SC / PV | `otherOpts: "-o max_stat_cache_size=100000 -o allow_other -o uid=10001,gid=10001,umask=022"` | 1.0 参数；`uid/gid` 让 ossfs 把全部文件呈现为 10001 属主（非 root 运行必需，需与 `--default-run-as-user` 一致）；改动只对新建 PV 生效，旧 PV 见 `docs/runbooks/workspace-nonroot-migration.md` |
 | SC / PV | `url: "http://<oss-endpoint>"` | 专有云/内网 OSS 显式写协议与内网 Endpoint（不写协议会被驱动强制补 `https://`） |
 | SC（按需） | `sigVersion: "v4"` + `region` | 仅当 Bucket 为公共云新建 Bucket（2025-09-01 起强制 V4）时添加；存量专有云 Bucket 保持 V1，不要加 |
 
@@ -83,21 +83,21 @@
 | 文档 | 定位 | 与本文的关系 |
 | :--- | :--- | :--- |
 | [storage_plan.md](storage_plan.md)（本文） | 存储方案定版结论与索引 | 权威来源 |
-| [offline_deployment_guide.md](offline_deployment_guide.md) | 离线生产部署手册 | 主线 = OSS + ossfs 1.0；附录 A = Local Path，附录 B = NAS/NFS，附录 C = ACK（暂不启用） |
+| [offline_deployment_guide.md](../runbooks/offline_deployment_guide.md) | 离线生产部署手册 | 主线 = OSS + ossfs 1.0；附录 A = Local Path，附录 B = NAS/NFS，附录 C = ACK（暂不启用） |
 | [deployment_architecture.md](deployment_architecture.md) | 系统部署架构与组件职责 | 存储层按 OSS CSI + ossfs 1.0 描述 |
 | [oss_storage_architecture.md](oss_storage_architecture.md) | OSS 运行期数据链路与排障 | 主线实现说明 |
 | [storage_migration_guide.md](storage_migration_guide.md) | 存量数据迁移 | 主线 = 迁移到 OSS；附录 A = 旧的 Local Path → NAS 迁移 |
-| [workspace_user_manual.md](workspace_user_manual.md) | Workspace CR 参数手册 | 默认 `storageClass: alicloud-oss`，OSS 语义 |
-| [../README.md](../README.md) | 仓库总览与快速入门 | 与本文结论一致 |
-| [../deploy-ack/README.md](../deploy-ack/README.md) | ACK 部署包（附录 C） | 顶部标注"暂不启用" |
+| [workspace_user_manual.md](../reference/workspace_user_manual.md) | Workspace CR 参数手册 | 默认 `storageClass: alicloud-oss`，OSS 语义 |
+| [../README.md](../../README.md) | 仓库总览与快速入门 | 与本文结论一致 |
+| [../deploy-ack/README.md](../../deploy-ack/README.md) | ACK 部署包（附录 C） | 顶部标注"暂不启用" |
 
 ---
 
 ## 6. 各文档中的附录索引
 
-- **附录 A：Local Path 本地物理盘方案** —— 见 [offline_deployment_guide.md](offline_deployment_guide.md) 附录 A
-- **附录 B：NAS / NFS 网络共享方案** —— 见 [offline_deployment_guide.md](offline_deployment_guide.md) 附录 B
-- **附录 C：阿里云 ACK 部署包（暂不启用）** —— 见 [offline_deployment_guide.md](offline_deployment_guide.md) 附录 C 与 [../deploy-ack/README.md](../deploy-ack/README.md)
+- **附录 A：Local Path 本地物理盘方案** —— 见 [offline_deployment_guide.md](../runbooks/offline_deployment_guide.md) 附录 A
+- **附录 B：NAS / NFS 网络共享方案** —— 见 [offline_deployment_guide.md](../runbooks/offline_deployment_guide.md) 附录 B
+- **附录 C：阿里云 ACK 部署包（暂不启用）** —— 见 [offline_deployment_guide.md](../runbooks/offline_deployment_guide.md) 附录 C 与 [../deploy-ack/README.md](../../deploy-ack/README.md)
 - **附录 A（迁移）：Local Path → NAS** —— 见 [storage_migration_guide.md](storage_migration_guide.md) 附录 A
 
 ---

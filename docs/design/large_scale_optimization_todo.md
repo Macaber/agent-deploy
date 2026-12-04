@@ -21,7 +21,7 @@
 ### 🔴 阶段一：紧急核心性能与稳定性攻坚 (P0 - 阻断级问题)
 
 - [x] **Task 1.1：控制器开启高并发调谐与客户端限流调优**
-  - **位置**：[`cmd/main.go`](file:///Users/yfsun/mywork/myproject/agent-deploy/cmd/main.go)、[`internal/controller/workspace_controller.go`](file:///Users/yfsun/mywork/myproject/agent-deploy/internal/controller/workspace_controller.go)
+  - **位置**：[`cmd/main.go`](../../cmd/main.go)、[`internal/controller/workspace_controller.go`](../../internal/controller/workspace_controller.go)
   - **内容**：
     - 在 `restConfig` 中将默认 QPS 提升至 `300~500`，Burst 提升至 `600~1000`（支持命令行参数 `--kube-api-qps` 与 `--kube-api-burst` 自定义）。
     - 在 `SetupWithManager` 中通过 `WithOptions(controller.Options{MaxConcurrentReconciles: maxConcurrent})` 开启并发调谐（支持 `--max-concurrent-reconciles` 传参，默认 30 并发）。
@@ -84,7 +84,7 @@
 
 ### 🟡 阶段三：底层存储并发升级与分层加速 (P1)
 
-> 存储主线已定版为 **OSS 对象存储卷 + ossfs 1.0**（见 [storage_plan.md](storage_plan.md)）。本节是 OSS 主线的性能演进项；Task 3.1 只适用于附录 B 的存量 NAS/NFS 集群，不代表当前落地方案。
+> 存储主线已定版为 **OSS 对象存储卷 + ossfs 1.0**（见 [storage_plan.md](../architecture/storage_plan.md)）。本节是 OSS 主线的性能演进项；Task 3.1 只适用于附录 B 的存量 NAS/NFS 集群，不代表当前落地方案。
 
 - [ ] **Task 3.1：废弃单机 NFS（仅适用于附录/存量集群方案）**
   - **位置**：`deploy/nfs/`（部署手册附录 B，存量集群）
@@ -106,7 +106,7 @@
 ### 🟡 阶段四：API-Server 网关异步化与性能增强 (P1)
 
 - [ ] **Task 4.1：工作空间启动/唤醒接口异步化 (202 Accepted + 状态通知)**
-  - **位置**：[`cmd/api-server/main.go`](file:///Users/yfsun/mywork/myproject/agent-deploy/cmd/api-server/main.go)
+  - **位置**：[`cmd/api-server/main.go`](../../cmd/api-server/main.go)
   - **内容**：
     - 废除当前在 HTTP Request 内部使用 `pollWorkspaceRunning` 同步阻塞 90 秒的逻辑。
     - 接口创建/唤醒 CR 成功后直接返回 `202 Accepted`。
@@ -114,12 +114,12 @@
   - **验收标准**：API-Server 启动/唤醒接口 P99 响应时间从 10~30 秒降至 50 毫秒以内。
 
 - [x] **Task 4.2：列表查询增加分页与本地 Informer 缓存**
-  - **位置**：[`cmd/api-server/main.go`](file:///Users/yfsun/mywork/myproject/agent-deploy/cmd/api-server/main.go#L160-L196) (`listWorkspacesHandler`)
+  - **位置**：[`cmd/api-server/main.go`](../../cmd/api-server/main.go#L160-L196) (`listWorkspacesHandler`)
   - **内容**：
     - 增加分页支持（`page`, `pageSize`）与标签筛选（Owner/Namespace）。
     - API-Server 接入本地 Informer 内存缓存（或 Redis 同步缓存），严禁直接直连 K8s API Server 进行无分页全量 List。
   - **验收标准**：`GET /api/workspaces` 在 5,000 实例规模下吞吐量达到 1,000+ QPS，内存稳定不漂移。
-  - **实现说明**：新增 [`cmd/api-server/workspace_cache.go`](file:///Users/yfsun/mywork/myproject/agent-deploy/cmd/api-server/workspace_cache.go)——基于 controller-runtime 共享 Informer（仅 Watch Workspace 一种类型，限定内存边界）的事件驱动物化视图：Informer 事件将 CR 投影为轻量 DTO 后入 pending map（不保留全量 CR），防抖合并突发事件后重建「排序切片 + Namespace/Owner/OA 索引」快照，经 `atomic.Pointer` 原子发布，旧快照整体交由 GC 回收，内存不漂移；请求路径为原子读 + 索引筛选 + 分页切片 + JSON 编码，全程零 K8s API Server 往返。`GET /api/workspaces` 支持 `page`/`pageSize`（缺省 pageSize=50，上限 `WORKSPACE_LIST_MAX_PAGE_SIZE` 默认 200，非法值返回 400）与 `namespace`/`owner`/`oa` 组合筛选；不带分页参数时保持旧版裸数组响应契约（未过滤的全量响应在快照重建时预编码，单次 `w.Write` 直出）。`/healthz` 升级为就绪探针（Informer 缓存同步后才返回 200），HTTP Server 增加 ReadHeaderTimeout/IdleTimeout 与优雅停机。实测：5,000 实例规模分页查询 ≈57,000 QPS（验收线 1,000+），5 万次请求堆内存零漂移（-3.6MB），`-race` 无告警。
+  - **实现说明**：新增 [`cmd/api-server/workspace_cache.go`](../../cmd/api-server/workspace_cache.go)——基于 controller-runtime 共享 Informer（仅 Watch Workspace 一种类型，限定内存边界）的事件驱动物化视图：Informer 事件将 CR 投影为轻量 DTO 后入 pending map（不保留全量 CR），防抖合并突发事件后重建「排序切片 + Namespace/Owner/OA 索引」快照，经 `atomic.Pointer` 原子发布，旧快照整体交由 GC 回收，内存不漂移；请求路径为原子读 + 索引筛选 + 分页切片 + JSON 编码，全程零 K8s API Server 往返。`GET /api/workspaces` 支持 `page`/`pageSize`（缺省 pageSize=50，上限 `WORKSPACE_LIST_MAX_PAGE_SIZE` 默认 200，非法值返回 400）与 `namespace`/`owner`/`oa` 组合筛选；不带分页参数时保持旧版裸数组响应契约（未过滤的全量响应在快照重建时预编码，单次 `w.Write` 直出）。`/healthz` 升级为就绪探针（Informer 缓存同步后才返回 200），HTTP Server 增加 ReadHeaderTimeout/IdleTimeout 与优雅停机。实测：5,000 实例规模分页查询 ≈57,000 QPS（验收线 1,000+），5 万次请求堆内存零漂移（-3.6MB），`-race` 无告警。
 
 ---
 

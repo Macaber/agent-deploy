@@ -7,14 +7,14 @@
 > * 生产环境**统一使用 OSS 对象存储卷 + ossfs 1.0**（CSI `fuseType: ossfs`）作为工作空间持久化存储，**不启用 ossfs 2.0**。
 > * 个人工作空间卷由 Operator 按 StorageClass `alicloud-oss` 自动创建**静态 PV**（子路径 `/workspaces/<workspace-name>`）+ RWX PVC；公共资产使用共享 PV/PVC `global-oss-share-pv` / `global-oss-share-pvc`（`path: /shared-assets`）。
 > * **NAS / NFS 与 Local Path 不再是生产方案**，仅作为文末 **附录 A**（Local Path）/ **附录 B**（NAS / NFS）的备选保留；**阿里云 ACK 部署包 `deploy-ack/` 暂不启用**（**附录 C**）。
-> * 唯一权威依据：[`docs/storage_plan.md`](storage_plan.md)；运行期数据链路、四组件关系与排障：[`docs/oss_storage_architecture.md`](oss_storage_architecture.md)。
+> * 唯一权威依据：[`docs/architecture/storage_plan.md`](../architecture/storage_plan.md)；运行期数据链路、四组件关系与排障：[`docs/architecture/oss_storage_architecture.md`](../architecture/oss_storage_architecture.md)。
 
 ---
 
 ## 增量升级参考入口
 
-* **仅在已有集群升级 Unified Egress**（2026-11-20 增量路线）：参考文末 **附录 D** 与 [统一出站投产手册](deploy/egress-production-runbook.md)，无需重跑存储、Ingress、DNS 与 Kata 步骤。
-* **仅在已有集群升级 v1.0.46（`workspace-gateway` + 统一边界 ConfigMap）**：参考 [v1.0.46 升级投产手册](deploy/v1.0.46-production-runbook.md)，注意必须先部署并验收 `workspace-gateway`，再升级 Operator。
+* **仅在已有集群升级 Unified Egress**（2026-11-20 增量路线）：参考文末 **附录 D** 与 [统一出站投产手册](releases/egress-production-runbook.md)，无需重跑存储、Ingress、DNS 与 Kata 步骤。
+* **仅在已有集群升级 v1.0.46（`workspace-gateway` + 统一边界 ConfigMap）**：参考 [v1.0.46 升级投产手册](releases/v1.0.46-production-runbook.md)，注意必须先部署并验收 `workspace-gateway`，再升级 Operator。
 * **全新离线集群部署**：按本文 **步骤 1 – 步骤 11** 线性执行即可，已包含 Unified Egress、`workspace-gateway` 与监控接入的完整主线步骤。
 
 ## 方案结论与适用范围
@@ -39,7 +39,7 @@
 3. **与 Operator 能力匹配**：Operator 已内建 OSS 静态 PV 自动创建（`reconcilePVC`）、子路径隔离、RWX 共享与 `Retain` 保留语义，无需额外组件。
 4. **共享资产复用**：公共工具包通过独立 Bucket 前缀 + RWX 共享 PVC 下发，与个人数据物理隔离。
 
-> 历史演进、备选方案对比与迁移路径见 [`docs/storage_plan.md`](storage_plan.md) 与 [`docs/storage_migration_guide.md`](storage_migration_guide.md)；本文只描述**已定版主线**。
+> 历史演进、备选方案对比与迁移路径见 [`docs/architecture/storage_plan.md`](../architecture/storage_plan.md) 与 [`docs/storage_migration_guide.md`](storage_migration_guide.md)；本文只描述**已定版主线**。
 
 ### ossfs 1.0 固定参数（不得与 2.0 参数混用）
 
@@ -56,17 +56,17 @@
 
 | 层次 | 组件 / 清单 | 职责 |
 | :--- | :--- | :--- |
-| CSI 控制面 | [csi-controller.yaml](../deploy/oss/csi-controller.yaml)（`csi-controller-oss`，1 副本） | Attach/Detach，在 `ack-csi-fuse` 命名空间创建/删除 FUSE Pod |
-| CSI 节点面 | [csi-plugin.yaml](../deploy/oss/csi-plugin.yaml)（`csi-plugin-oss` DaemonSet） | 向 kubelet 注册驱动、NodePublish/Unpublish、bind-mount 到 Workspace Pod |
+| CSI 控制面 | [csi-controller.yaml](../../deploy/oss/csi-controller.yaml)（`csi-controller-oss`，1 副本） | Attach/Detach，在 `ack-csi-fuse` 命名空间创建/删除 FUSE Pod |
+| CSI 节点面 | [csi-plugin.yaml](../../deploy/oss/csi-plugin.yaml)（`csi-plugin-oss` DaemonSet） | 向 kubelet 注册驱动、NodePublish/Unpublish、bind-mount 到 Workspace Pod |
 | 数据面 | FUSE Pod（每卷一个，运行 ossfs 1.0） | 真正挂载 OSS，负责缓存与上传下载 |
-| 凭证 | [secret.yaml](../deploy/oss/secret.yaml)（`default/oss-secret`） | OSS AccessKey，供 SC 与 PV 的 secret 引用 |
-| 个人卷 | [storageclass.yaml](../deploy/oss/storageclass.yaml)（`alicloud-oss`） | 声明 Bucket / Endpoint / ossfs 1.0 参数；Operator 据此创建静态 PV |
-| 共享卷 | [shared_pv_template.yaml](../deploy/oss-public/shared_pv_template.yaml)、[shared_pvc_template.yaml](../deploy/oss-public/shared_pvc_template.yaml) | 公共资产 RWX 共享（`global-oss-share-pv` / `global-oss-share-pvc`） |
-| 统一出站控制 | [egress-install.production.yaml](../deploy/production-egress/egress-install.production.yaml)、[egress-legacy-initial.yaml](../deploy/production-egress/egress-legacy-initial.yaml) | `workspace-egress-boundary` 网段清单、Envoy + `egress-guard` + `egress-sync` 共享出站代理 |
-| 统一入口网关 | [workspace-gateway-deploy.yaml](../deploy/workspace-gateway-deploy.yaml) | 4 副本路由网关 + `*.bocomcode` 泛域名 Ingress，替代单 Workspace 独立 Ingress |
-| 监控与看板 | [prometheus-agent-deploy.yaml](../deploy/prometheus/prometheus-agent-deploy.yaml)、[workspace-operator.json](../deploy/grafana/dashboards/workspace-operator.json)、[workspace-gateway.json](../deploy/grafana/dashboards/workspace-gateway.json) | 集群内轻量 Prometheus Agent 推送（或 ServiceMonitor/Scrape）+ Grafana 全链路看板与网关专属看板 |
+| 凭证 | [secret.yaml](../../deploy/oss/secret.yaml)（`default/oss-secret`） | OSS AccessKey，供 SC 与 PV 的 secret 引用 |
+| 个人卷 | [storageclass.yaml](../../deploy/oss/storageclass.yaml)（`alicloud-oss`） | 声明 Bucket / Endpoint / ossfs 1.0 参数；Operator 据此创建静态 PV |
+| 共享卷 | [shared_pv_template.yaml](../../deploy/oss-public/shared_pv_template.yaml)、[shared_pvc_template.yaml](../../deploy/oss-public/shared_pvc_template.yaml) | 公共资产 RWX 共享（`global-oss-share-pv` / `global-oss-share-pvc`） |
+| 统一出站控制 | [egress-install.production.yaml](../../deploy/production-egress/egress-install.production.yaml)、[egress-legacy-initial.yaml](../../deploy/production-egress/egress-legacy-initial.yaml) | `workspace-egress-boundary` 网段清单、Envoy + `egress-guard` + `egress-sync` 共享出站代理 |
+| 统一入口网关 | [workspace-gateway-deploy.yaml](../../deploy/workspace-gateway-deploy.yaml) | 4 副本路由网关 + `*.bocomcode` 泛域名 Ingress，替代单 Workspace 独立 Ingress |
+| 监控与看板 | [prometheus-agent-deploy.yaml](../../deploy/prometheus/prometheus-agent-deploy.yaml)、[workspace-operator.json](../../deploy/grafana/dashboards/workspace-operator.json)、[workspace-gateway.json](../../deploy/grafana/dashboards/workspace-gateway.json) | 集群内轻量 Prometheus Agent 推送（或 ServiceMonitor/Scrape）+ Grafana 全链路看板与网关专属看板 |
 
-> 四个运行期组件（控制面 / 节点面 / ossfs FUSE Pod / Workspace Pod）的调用链与故障域，见 [`docs/oss_storage_architecture.md`](oss_storage_architecture.md)。
+> 四个运行期组件（控制面 / 节点面 / ossfs FUSE Pod / Workspace Pod）的调用链与故障域，见 [`docs/architecture/oss_storage_architecture.md`](../architecture/oss_storage_architecture.md)。
 
 ---
 
@@ -193,7 +193,7 @@ GOWORK=off make build-installer IMG=workspace-operator:v1.0.46
 # 当前 Makefile 已直接输出 deploy/install.yaml，无需从 dist/install.yaml 复制。
 ```
 
-此时 `deploy` 目录即成为离线交付包。主线需要用到的清单如下（均在仓库 [deploy/](../deploy) 下）：
+此时 `deploy` 目录即成为离线交付包。主线需要用到的清单如下（均在仓库 [deploy/](../../deploy) 下）：
 
 | 清单 | 用途 | 主线必需 |
 | :--- | :--- | :--- |
@@ -287,8 +287,8 @@ docker push $HARBOR/library/workspace-gateway:v0.1.0
 
 部署前按内网 Harbor 地址修改两处清单（若已用 `sed` 批量替换可跳过）：
 
-* [csi-plugin.yaml](../deploy/oss/csi-plugin.yaml)：DaemonSet 中 `csi-plugin` 与 `driver-registrar` 的 `image:` 改为内网 Harbor 地址。
-* [csi-controller.yaml](../deploy/oss/csi-controller.yaml)：`csi-controller` 与 `external-oss-attacher` 的 `image:` 改为内网地址；`DEFAULT_REGISTRY` 环境变量改为 Harbor 地址（如 `yourharbor.domain.com`）。若节点上导入的 `csi-ossfs` Tag 与默认值 `v1.91.11.ack.1-f3157f4` 不同，同步修改 `OSS_FUSE_OSSFS` 环境变量的 `image-tag=` 值（与 `ctr -n k8s.io images list | grep csi-ossfs` 的输出保持一致）。
+* [csi-plugin.yaml](../../deploy/oss/csi-plugin.yaml)：DaemonSet 中 `csi-plugin` 与 `driver-registrar` 的 `image:` 改为内网 Harbor 地址。
+* [csi-controller.yaml](../../deploy/oss/csi-controller.yaml)：`csi-controller` 与 `external-oss-attacher` 的 `image:` 改为内网地址；`DEFAULT_REGISTRY` 环境变量改为 Harbor 地址（如 `yourharbor.domain.com`）。若节点上导入的 `csi-ossfs` Tag 与默认值 `v1.91.11.ack.1-f3157f4` 不同，同步修改 `OSS_FUSE_OSSFS` 环境变量的 `image-tag=` 值（与 `ctr -n k8s.io images list | grep csi-ossfs` 的输出保持一致）。
 
 > **内网 http 环境注意**：driver 默认会给不带协议的 URL 强制拼 `https://` 前缀。如果内部 OSS/对象存储只支持 **http**（如专有云 OSS），必须：
 > 1. 在 `csi-controller.yaml` 与 `csi-plugin.yaml` 中保持环境变量 `PRIVATE_CLOUD_TAG: "true"`（专有云开关，禁止 driver 改写 URL 与协议）；
@@ -511,14 +511,14 @@ Operator 会据此自动创建以下资源（**无需手工创建**）：
 4. 如需彻底清理，必须由管理员显式执行 `kubectl delete pvc <workspace>-pvc`、`kubectl delete pv <workspace>-pv`，并用 ossutil 清理对应 OSS 前缀。
 5. 公共共享 PV（`global-oss-share-pv`）不属于任何 Workspace，其数据同样不受影响。
 
-> 存量 Local Path 数据切换到 OSS 的一次性迁移步骤，见 [`docs/storage_migration_guide.md`](storage_migration_guide.md) 与 [`hack/migrate-localpath-to-oss.sh`](../hack/migrate-localpath-to-oss.sh)。
+> 存量 Local Path 数据切换到 OSS 的一次性迁移步骤，见 [`docs/storage_migration_guide.md`](storage_migration_guide.md) 与 [`hack/migrate-localpath-to-oss.sh`](../../hack/migrate-localpath-to-oss.sh)。
 
 ---
 
 ## 步骤 4：部署 Ingress 路由网关 (Kubeadm 集群适配)
 
 1. **修改配置文件**：
-   打开 [`deploy/ingress-deploy.yaml`](../deploy/ingress-deploy.yaml)，将所有 `image:` 字段替换为您私有镜像仓库对应的内网地址。
+   打开 [`deploy/ingress-deploy.yaml`](../../deploy/ingress-deploy.yaml)，将所有 `image:` 字段替换为您私有镜像仓库对应的内网地址。
 2. **执行基础部署**：
 
    ```bash
@@ -555,7 +555,7 @@ Operator 会据此自动创建以下资源（**无需手工创建**）：
 
 ## 步骤 6：部署统一出站控制（Unified Egress）
 
-新版 `deploy/install.yaml` 默认开启 `EGRESS_ENABLED=true`，并通过 `workspace-egress-boundary` ConfigMap 读取受保护的内网网段清单。因此在部署 Operator 之前，需先初始化出站边界与共享代理 `workspace-egress`（详见 [统一出站投产手册](deploy/egress-production-runbook.md)）。
+新版 `deploy/install.yaml` 默认开启 `EGRESS_ENABLED=true`，并通过 `workspace-egress-boundary` ConfigMap 读取受保护的内网网段清单。因此在部署 Operator 之前，需先初始化出站边界与共享代理 `workspace-egress`（详见 [统一出站投产手册](releases/egress-production-runbook.md)）。
 
 1. **创建系统命名空间（若尚未创建）**：
 
@@ -563,7 +563,7 @@ Operator 会据此自动创建以下资源（**无需手工创建**）：
    kubectl create namespace agent-deploy-system --dry-run=client -o yaml | kubectl apply -f -
    ```
 
-2. **填写集群边界与代理清单**（[`deploy/production-egress/egress-install.production.yaml`](../deploy/production-egress/egress-install.production.yaml)）：
+2. **填写集群边界与代理清单**（[`deploy/production-egress/egress-install.production.yaml`](../../deploy/production-egress/egress-install.production.yaml)）：
    * 替换 `workspace-egress-boundary` ConfigMap 中的两个占位符：
      * `EGRESS_DNS_SERVERS`（原 `__PRODUCTION_DNS_IPV4__`）：集群内 CoreDNS / 上游 DNS 的明确 IPv4 地址（逗号分隔）；
      * `EGRESS_PROTECTED_CIDRS`（原 `__PRODUCTION_PROTECTED_CIDRS__`）：集群 Pod CIDR、Service CIDR、节点网段及内网管理网段（逗号分隔），`egress-guard` 和 Operator 共用此清单。
@@ -593,9 +593,9 @@ Operator 会据此自动创建以下资源（**无需手工创建**）：
 
 ## 步骤 7：部署统一入口网关（`workspace-gateway`）
 
-> ⚠️ **硬前置要求**：`deploy/install.yaml` 默认对 `bocomwork` 命名空间开启 `--disable-per-workspace-ingress=true --unified-gateway-namespaces=bocomwork`，Operator 将不再为每个 Workspace 创建 `<ws>-ingress`。**必须先完成本步骤并验收网关就绪，再执行步骤 8 部署 Operator**，否则新创建的 Workspace 流量会返回 404（设计细节见 [`docs/workspace_gateway_design.md`](workspace_gateway_design.md) 与 [v1.0.46 升级投产手册](deploy/v1.0.46-production-runbook.md)）。
+> ⚠️ **硬前置要求**：`deploy/install.yaml` 默认对 `bocomwork` 命名空间开启 `--disable-per-workspace-ingress=true --unified-gateway-namespaces=bocomwork`，Operator 将不再为每个 Workspace 创建 `<ws>-ingress`。**必须先完成本步骤并验收网关就绪，再执行步骤 8 部署 Operator**，否则新创建的 Workspace 流量会返回 404（设计细节见 [`docs/design/workspace_gateway_design.md`](../design/workspace_gateway_design.md) 与 [v1.0.46 升级投产手册](releases/v1.0.46-production-runbook.md)）。
 
-1. **编辑网关清单**（[`deploy/workspace-gateway-deploy.yaml`](../deploy/workspace-gateway-deploy.yaml)）：
+1. **编辑网关清单**（[`deploy/workspace-gateway-deploy.yaml`](../../deploy/workspace-gateway-deploy.yaml)）：
    * 将 `image: workspace-gateway:v0.1.0` 替换为实际镜像地址（若走 Harbor 则写 `$HARBOR/library/workspace-gateway:v0.1.0`）；
    * 将 `WORKSPACE_DOMAIN`（如 `bocomcode` / `yourdomain.local`）、`DEFAULT_NAMESPACE`（如 `bocomwork`）以及 `workspace-unified-wildcard-ingress` 中的 `host: "*.bocomcode"` 改为与步骤 5 一致的域名；
    * **禁止修改 Pod 标签引入隔离标记**：`workspace-gateway` Pod **绝对不能**携带 `app.kubernetes.io/managed-by=workspace-operator` 或 `workspace.bocom.io/egress-version`，否则会被 Workspace 出站 NetworkPolicy 拦截导致网关无法连接任何 Workspace Pod。
@@ -656,7 +656,7 @@ Operator 会据此自动创建以下资源（**无需手工创建**）：
 
 ## 步骤 9：部署监控与可观测性（Prometheus + Grafana）
 
-系统提供两种 Prometheus 接入模式（按实际监控基础设施二选一），完整参数与排错见 [`deploy/prometheus/README.md`](../deploy/prometheus/README.md) 与 [`deploy/grafana/README.md`](../deploy/grafana/README.md)。
+系统提供两种 Prometheus 接入模式（按实际监控基础设施二选一），完整参数与排错见 [`deploy/prometheus/README.md`](../../deploy/prometheus/README.md) 与 [`deploy/grafana/README.md`](../../deploy/grafana/README.md)。
 
 ### 9.1 场景 A：Prometheus 部署在集群外（推荐用集群内轻量 Agent 统一推送）
 
@@ -665,7 +665,7 @@ Operator 会据此自动创建以下资源（**无需手工创建**）：
 1. **在集群外 Prometheus 开启 Remote Write 接收**：
    在外部 Prometheus 启动参数加上 `--web.enable-remote-write-receiver` 并重启/重载，确保集群内节点/Pod 可连通外部 Prometheus 端口（如 `9090`）。
 
-2. **修改配置并部署 Agent**（[`deploy/prometheus/prometheus-agent-deploy.yaml`](../deploy/prometheus/prometheus-agent-deploy.yaml)）：
+2. **修改配置并部署 Agent**（[`deploy/prometheus/prometheus-agent-deploy.yaml`](../../deploy/prometheus/prometheus-agent-deploy.yaml)）：
    * 修改 `global.external_labels.cluster` 为当前集群唯一标识（如 `prod` / `prod1`，对应 Grafana 看板顶部「集群」变量）；
    * 修改 `remote_write[0].url` 为 `http://<外部Prometheus地址>:9090/api/v1/write`（如开启鉴权/TLS 可按文件内注释取消对应字段）；
    * 将 `image: prom/prometheus:v3.5.3` 替换为内网 Harbor 地址（节点直导离线模式保留原 tag 即可）；
@@ -686,14 +686,14 @@ Operator 会据此自动创建以下资源（**无需手工创建**）：
   kubectl apply -n monitoring -f ./deploy/prometheus/servicemonitor-workspace-gateway.yaml
   ```
 
-* **原生自建 Prometheus**：将 [`deploy/prometheus/prometheus-scrape.yaml`](../deploy/prometheus/prometheus-scrape.yaml) 中的 `workspace-operator` 与 `workspace-gateway` 两个 job 追加到 `prometheus.yml` 并 reload。
+* **原生自建 Prometheus**：将 [`deploy/prometheus/prometheus-scrape.yaml`](../../deploy/prometheus/prometheus-scrape.yaml) 中的 `workspace-operator` 与 `workspace-gateway` 两个 job 追加到 `prometheus.yml` 并 reload。
 
 ### 9.3 导入 Grafana 看板与（可选）规则
 
 1. 在 Grafana 中依次进入 **Dashboards → New → Import**，分别上传以下两张看板并选择接入的 Prometheus 数据源（`uid` 固定，重复导入直接覆盖）：
-   - [`deploy/grafana/dashboards/workspace-operator.json`](../deploy/grafana/dashboards/workspace-operator.json)（`uid: workspace-operator`）：工作空间规模与启动 SLO（支持 `$namespace` 对齐门户视图）、分路径/子阶段调谐耗时与错误、APIServer QPS/延迟/限流等待、进程内存/GC/HA 主备状态，以及最底部默认折叠的 **「统一网关 workspace-gateway」** 集群汇总区。
-   - [`deploy/grafana/dashboards/workspace-gateway.json`](../deploy/grafana/dashboards/workspace-gateway.json)（`uid: workspace-gateway`）：统一网关专属看板，支持 `$cluster` 与 `$pod` 筛选，按 4 个副本拆分展示实例健康对比表、请求 QPS / 活跃连接负载均衡、路由表一致性、状态码/延迟/错误归因与 Go 进程资源。
-2. **（可选）Recording Rules 与告警规则**：[`deploy/prometheus/recording-rules.yaml`](../deploy/prometheus/recording-rules.yaml) 与 [`deploy/prometheus/alert-rules.yaml`](../deploy/prometheus/alert-rules.yaml) 为 `PrometheusRule` 格式（集群内 Prometheus Operator 可直接 `kubectl apply -n monitoring -f ...`；外部原生 Prometheus 可将 `spec.groups` 段复制到 `rule_files` 中启用）。
+   - [`deploy/grafana/dashboards/workspace-operator.json`](../../deploy/grafana/dashboards/workspace-operator.json)（`uid: workspace-operator`）：工作空间规模与启动 SLO（支持 `$namespace` 对齐门户视图）、分路径/子阶段调谐耗时与错误、APIServer QPS/延迟/限流等待、进程内存/GC/HA 主备状态，以及最底部默认折叠的 **「统一网关 workspace-gateway」** 集群汇总区。
+   - [`deploy/grafana/dashboards/workspace-gateway.json`](../../deploy/grafana/dashboards/workspace-gateway.json)（`uid: workspace-gateway`）：统一网关专属看板，支持 `$cluster` 与 `$pod` 筛选，按 4 个副本拆分展示实例健康对比表、请求 QPS / 活跃连接负载均衡、路由表一致性、状态码/延迟/错误归因与 Go 进程资源。
+2. **（可选）Recording Rules 与告警规则**：[`deploy/prometheus/recording-rules.yaml`](../../deploy/prometheus/recording-rules.yaml) 与 [`deploy/prometheus/alert-rules.yaml`](../../deploy/prometheus/alert-rules.yaml) 为 `PrometheusRule` 格式（集群内 Prometheus Operator 可直接 `kubectl apply -n monitoring -f ...`；外部原生 Prometheus 可将 `spec.groups` 段复制到 `rule_files` 中启用）。
 
 ---
 
@@ -994,7 +994,7 @@ kubectl exec -it <new-workspace-pod-name> -- cat /workspace/persist-check.txt   
 ossutil ls oss://your-user-workspaces-bucket/workspaces/ws-alice/
 ```
 
-> 写入与上传是异步的：大文件或仍在持有 fd 时立即停止工作空间，尾部数据有丢失风险，详见 [`docs/oss_storage_architecture.md`](oss_storage_architecture.md) 第 5 节。
+> 写入与上传是异步的：大文件或仍在持有 fd 时立即停止工作空间，尾部数据有丢失风险，详见 [`docs/architecture/oss_storage_architecture.md`](../architecture/oss_storage_architecture.md) 第 5 节。
 
 ### 11.5 统一出站控制验证
 
@@ -1073,20 +1073,20 @@ min by (cluster) (workspace_gateway_cache_synced)
 | `AccessDenied` | AK 无权限 | 检查 `oss-secret` 与 RAM 授权 |
 | `SignatureDoesNotMatch` | 签名版本 / Region 不匹配 | 新建 Bucket 需 `sigVersion: v4` + `region` |
 | 挂载失败，参数报错 | `fuseType` 与 `otherOpts` 混用（1.0 / 2.0） | 统一 ossfs 1.0 参数 |
-| `ack-csi-fuse` 下无 FUSE Pod | 缺少 `csi-controller-oss` | 部署 [csi-controller.yaml](../deploy/oss/csi-controller.yaml) |
+| `ack-csi-fuse` 下无 FUSE Pod | 缺少 `csi-controller-oss` | 部署 [csi-controller.yaml](../../deploy/oss/csi-controller.yaml) |
 | Pod 卡 `ContainerCreating` | Node Plugin 未注册 / Attach 失败 | 查看 `driver-registrar` 与 `csi-plugin` 容器日志 |
 | Pod 卡 `Terminating` | NodeUnpublish 失败 | 查看节点插件日志与节点 mount 状态 |
 | `workspace-egress` 启动失败或 Workspace 报代理未就绪 | 缺失 `workspace-egress-boundary` 或内网占位符未填 | 检查 `EGRESS_DNS_SERVERS` / `EGRESS_PROTECTED_CIDRS` 与 `workspace-egress` Pod 日志 |
 | 统一网关返回 404 / 502 / 503 | 网关未在 Operator 前就绪，或误打隔离标签 | 检查 `workspace-unified-wildcard-ingress`、`workspace_gateway_cache_synced`，确认网关 Pod 无 `app.kubernetes.io/managed-by=workspace-operator` 标签 |
 | Prometheus Agent 推送报错 404/405 或样本翻倍 | 外部 Prometheus 未开启接收参数，或未删旧 NodePort job | 在外部 Prometheus 启用 `--web.enable-remote-write-receiver`；若之前配过 NodePort 抓取，从外部 `prometheus.yml` 移除旧 job |
 
-> 更完整的四组件排障路径（日志、FUSE Pod、挂载目录）见 [`docs/oss_storage_architecture.md`](oss_storage_architecture.md) 第 4、6 节。
+> 更完整的四组件排障路径（日志、FUSE Pod、挂载目录）见 [`docs/architecture/oss_storage_architecture.md`](../architecture/oss_storage_architecture.md) 第 4、6 节。
 
 ---
 
 ## 附录 A：Local Path 本地物理盘方案（备选）
 
-> **状态：备选，不用于生产默认存储**。仅适用于离线演练、性能对照试验与临时环境（依据 [`docs/storage_plan.md`](storage_plan.md) §3.2）。
+> **状态：备选，不用于生产默认存储**。仅适用于离线演练、性能对照试验与临时环境（依据 [`docs/architecture/storage_plan.md`](../architecture/storage_plan.md) §3.2）。
 > 本附录命令保持可用，但**不参与主线部署流程，也不在步骤 11 的验收清单中**。启用前请先确认 `alicloud-oss` 仍是集群默认 StorageClass 或 Workspace 显式指定了 `storageClass`。
 
 ### A.1 在【集群每台物理节点】上初始化目录
@@ -1105,7 +1105,7 @@ mkdir -p /data/bocomwork-share/opencodedir
 
 ### A.2 在【Master 节点】部署 Local Path Provisioner
 
-在仓库根目录执行（清单位于 [deploy/local](../deploy/local)）：
+在仓库根目录执行（清单位于 [deploy/local](../../deploy/local)）：
 
 ```bash
 # 部署本地动态分配器 (包含 Master 节点污点容忍与辅助 Pod RBAC 授权)
@@ -1115,7 +1115,7 @@ kubectl apply -f ./deploy/local/local-path-storage.yaml
 kubectl apply -f ./deploy/local/public-toolkits-pvc.yaml
 ```
 
-> **注意**：如果集群所有节点均为 Master 节点，部署的 [local-path-storage.yaml](../deploy/local/local-path-storage.yaml) 中已自动包含了针对 `node-role.kubernetes.io/master` 和 `control-plane` 的 NoSchedule 容忍（Tolerations），以及创建辅助目录 Pod 的 `create`/`delete` 权限。
+> **注意**：如果集群所有节点均为 Master 节点，部署的 [local-path-storage.yaml](../../deploy/local/local-path-storage.yaml) 中已自动包含了针对 `node-role.kubernetes.io/master` 和 `control-plane` 的 NoSchedule 容忍（Tolerations），以及创建辅助目录 Pod 的 `create`/`delete` 权限。
 >
 > `public-toolkits-pvc.yaml` 中的共享 PVC 声明在 `bocomwork` 命名空间（`ReadOnlyMany` + hostPath）。演练前请先 `kubectl create namespace bocomwork`，或按实际环境修改清单中的 `namespace`，否则第二条命令会失败。
 
@@ -1135,7 +1135,7 @@ kubectl annotate storageclass local-path storageclass.kubernetes.io/is-default-c
 
 ## 附录 B：NAS/NFS 网络共享方案（备选）
 
-> **状态：备选，不用于新建生产 Workspace 的默认存储**。仅用于存量数据迁移过渡期或 OSS 不可用时的应急回退（依据 [`docs/storage_plan.md`](storage_plan.md) §3.2）。
+> **状态：备选，不用于新建生产 Workspace 的默认存储**。仅用于存量数据迁移过渡期或 OSS 不可用时的应急回退（依据 [`docs/architecture/storage_plan.md`](../architecture/storage_plan.md) §3.2）。
 > 本附录命令保持可用，但**不参与主线部署流程，也不在步骤 8 的验收清单中**。
 
 如果在生产环境中搭建了外部 NAS 服务，或需要应急回退到 NFS：
@@ -1148,7 +1148,7 @@ kubectl apply -f ./deploy/nfs/rbac.yaml
 
 ### B.2 部署 NFS 动态卷供给器 (NFS Provisioner)
 
-编辑 [deploy/nfs/deployment.yaml](../deploy/nfs/deployment.yaml) 文件：
+编辑 [deploy/nfs/deployment.yaml](../../deploy/nfs/deployment.yaml) 文件：
 
 * 将 `image:` 修改为您内网私有 Harbor 仓库的地址：`yourharbor.domain.com/sig-storage/nfs-subdir-external-provisioner:v4.0.2`
 * 配置 `env` 环境变量中的 `NFS_SERVER`（NAS 的 IP 地址）和 `NFS_PATH`（NAS 上共享的根路径，如 `/nfs/workspaces`）。
@@ -1160,7 +1160,7 @@ kubectl apply -f ./deploy/nfs/rbac.yaml
 
 ### B.3 部署 NFS StorageClass（按需设为默认存储类）
 
-[deploy/nfs/class.yaml](../deploy/nfs/class.yaml) 定义了名为 `standard` 的 StorageClass：
+[deploy/nfs/class.yaml](../../deploy/nfs/class.yaml) 定义了名为 `standard` 的 StorageClass：
 
 ```bash
 # 部署 NFS 存储类
@@ -1187,12 +1187,12 @@ kubectl apply -f ./deploy/nfs-public/shared_pvc_template.yaml
 
 ## 附录 C：阿里云 ACK 部署包（暂不启用）
 
-> **状态：暂不启用**（依据 [`docs/storage_plan.md`](storage_plan.md) §3.1）。
+> **状态：暂不启用**（依据 [`docs/architecture/storage_plan.md`](../architecture/storage_plan.md) §3.1）。
 
 * **现状**：`deploy-ack/` 目录与 YAML 保留在仓库中，**当前生产部署不引用、不执行**，CI 也不涉及。
 * **原因**：当前交付环境为自建/离线 Kubernetes 集群，不走 ACK 托管组件（托管 CSI、Nginx Ingress、SLB、ACR）。
 * **何时重新启用**：确定上 ACK 时另行评审；启用前必须先校正该目录中的过时描述——尤其"删除 Workspace 会清理 OSS 前缀"与当前代码不一致（Operator 删除 Workspace 时**不清理** PV/PVC/OSS 数据，仅移除旧版遗留 finalizer）。
-* **本手册不提供 ACK 部署命令**；如确需参考，请阅读该目录说明文档：[`deploy-ack/README.md`](../deploy-ack/README.md)。
+* **本手册不提供 ACK 部署命令**；如确需参考，请阅读该目录说明文档：[`deploy-ack/README.md`](../../deploy-ack/README.md)。
 
 ACK 环境的差异点（托管 CSI / Ingress 无需自行部署）在该 README 中有完整描述，但与本文主线流程**互斥**，同一集群不要同时执行两套存储清单。
 
@@ -1228,7 +1228,7 @@ ACK 环境的差异点（托管 CSI / Ingress 无需自行部署）在该 README
 
 ### D.3 执行与验收
 
-严格按 [统一出站投产手册](deploy/egress-production-runbook.md) 的固定路线：体检 → 备份 → 镜像导入 → CRD 比对 → create-only 默认配置 → 首次代理安装 → 权限自检 → Operator/API 升级 → 接管 → 默认模式验收。镜像保持本地 tag（imagePullPolicy 均为 IfNotPresent），API 新镜像同时用于 API Deployment、代理 initialize-config 和 sync。
+严格按 [统一出站投产手册](releases/egress-production-runbook.md) 的固定路线：体检 → 备份 → 镜像导入 → CRD 比对 → create-only 默认配置 → 首次代理安装 → 权限自检 → Operator/API 升级 → 接管 → 默认模式验收。镜像保持本地 tag（imagePullPolicy 均为 IfNotPresent），API 新镜像同时用于 API Deployment、代理 initialize-config 和 sync。
 
 默认模式保留原网络行为，白名单切换影响所有 Workspace 并允许重建 Pod；同模式新增/删除 IP、域名规则热更新，不重建 Pod。保存成功不是验收通过。真实服务器验证由现场执行，不能将本地单测当成生产验收。
 
@@ -1238,17 +1238,17 @@ ACK 环境的差异点（托管 CSI / Ingress 无需自行部署）在该 README
 
 | 文档 | 定位 |
 | :--- | :--- |
-| [`docs/storage_plan.md`](storage_plan.md) | 存储方案**定版结论**（唯一权威来源） |
-| [`docs/oss_storage_architecture.md`](oss_storage_architecture.md) | OSS 运行期数据链路、四组件关系与排障 |
-| [`docs/deployment_architecture.md`](deployment_architecture.md) | 系统部署架构与组件职责 |
-| [`docs/deploy/egress-production-runbook.md`](deploy/egress-production-runbook.md) | 统一出站控制投产与排障手册 |
-| [`docs/workspace_gateway_design.md`](workspace_gateway_design.md) | 统一入口网关设计与灰切方案 |
-| [`docs/deploy/v1.0.46-production-runbook.md`](deploy/v1.0.46-production-runbook.md) | v1.0.46 升级与统一网关投产手册 |
-| [`deploy/prometheus/README.md`](../deploy/prometheus/README.md) | Prometheus 接入与轻量 Agent 推送手册 |
-| [`deploy/grafana/README.md`](../deploy/grafana/README.md) | Grafana 看板指标与告警规则说明 |
-| [`docs/workspace_user_manual.md`](workspace_user_manual.md) | Workspace CR 参数手册（`storageClass` / `sharedVolumeMounts`） |
-| [`README.md`](../README.md) | 仓库总览与快速入门 |
-| [`deploy-ack/README.md`](../deploy-ack/README.md) | 阿里云 ACK 部署包（暂不启用） |
+| [`docs/architecture/storage_plan.md`](../architecture/storage_plan.md) | 存储方案**定版结论**（唯一权威来源） |
+| [`docs/architecture/oss_storage_architecture.md`](../architecture/oss_storage_architecture.md) | OSS 运行期数据链路、四组件关系与排障 |
+| [`docs/architecture/deployment_architecture.md`](../architecture/deployment_architecture.md) | 系统部署架构与组件职责 |
+| [`docs/runbooks/releases/egress-production-runbook.md`](releases/egress-production-runbook.md) | 统一出站控制投产与排障手册 |
+| [`docs/design/workspace_gateway_design.md`](../design/workspace_gateway_design.md) | 统一入口网关设计与灰切方案 |
+| [`docs/runbooks/releases/v1.0.46-production-runbook.md`](releases/v1.0.46-production-runbook.md) | v1.0.46 升级与统一网关投产手册 |
+| [`deploy/prometheus/README.md`](../../deploy/prometheus/README.md) | Prometheus 接入与轻量 Agent 推送手册 |
+| [`deploy/grafana/README.md`](../../deploy/grafana/README.md) | Grafana 看板指标与告警规则说明 |
+| [`docs/reference/workspace_user_manual.md`](../reference/workspace_user_manual.md) | Workspace CR 参数手册（`storageClass` / `sharedVolumeMounts`） |
+| [`README.md`](../../README.md) | 仓库总览与快速入门 |
+| [`deploy-ack/README.md`](../../deploy-ack/README.md) | 阿里云 ACK 部署包（暂不启用） |
 
 ---
 
