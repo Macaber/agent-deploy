@@ -1,6 +1,6 @@
 # Workspace Operator 可观测性看板（Task 5.2）
 
-> 值班与排障请先看：[监控看板使用指南](../../docs/monitoring-dashboard-guide.md)（面板含义、告警线、3 分钟排障顺序）。
+> 值班与排障请先看：[监控看板使用指南](../../docs/runbooks/monitoring-dashboard-guide.md)（面板含义、告警线、3 分钟排障顺序）。
 
 ## 内容
 

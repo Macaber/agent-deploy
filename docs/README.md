@@ -24,6 +24,7 @@ docs/
 | 阅读场景 | 推荐起点 | 补充阅读 |
 | :--- | :--- | :--- |
 | **新接手项目 / 生产值班排障** | [生产架构全景与排障实战手册](architecture/production_architecture_and_troubleshooting.md) | [系统部署架构与组件职责](architecture/deployment_architecture.md) |
+| **监控看板与告警排障** | [监控看板使用指南](runbooks/monitoring-dashboard-guide.md) | [Prometheus 指标抓取与告警配置](../deploy/prometheus/README.md) |
 | **研发对接 API / 编写 Workspace YAML** | [API-Server 接口手册](reference/api_manual.md) | [Workspace CRD 配置手册](reference/workspace_user_manual.md) |
 | **网络架构评审 / 出入站排查** | [入站流量路径与压力分析](architecture/network_flow_external_to_pod.md) | [统一出站白名单架构说明](architecture/network_flow_pod_to_external.md) |
 | **存储底座选型与 OSS 原理** | [存储方案定版结论（权威）](architecture/storage_plan.md) | [OSS 存储运行期四组件详解](architecture/oss_storage_architecture.md) |
@@ -89,6 +90,7 @@ docs/
 | 文档 | 类型 | 核心内容摘要 | 状态 |
 | :--- | :--- | :--- | :--- |
 | [offline_deployment_guide.md](runbooks/offline_deployment_guide.md) | 离线全量部署 SOP | Air-Gapped 自建 K8s 集群从零打包、镜像导入、OSS CSI、Ingress、出站代理、网关、监控与验收全流程 | 生效中 |
+| [monitoring-dashboard-guide.md](runbooks/monitoring-dashboard-guide.md) | 监控看板使用指南 | Operator / Gateway 看板逐项含义、指标字典、告警线与 3 分钟排障顺序 | 生效中 |
 | [workspace-nonroot-migration.md](runbooks/workspace-nonroot-migration.md) | 专项迁移 Runbook | Workspace 非 Root 化（UID/GID `10001`）切换发布顺序、存量 PV/PVC 重建铁律与回滚步骤 | 生效中 |
 
 #### 4.2 单次版本投产与历史指令（`runbooks/releases/`）
