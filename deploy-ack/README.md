@@ -4,11 +4,11 @@
 >
 > 2026-11-04 起，本目录仅作为**后续上阿里云 ACK 的参考资料**保留，**当前生产部署不引用、不执行**：
 >
-> - 当前生产存储底座已定版为 **OSS 对象存储卷 + ossfs 1.0**，运行在自建/离线 Kubernetes 集群，部署主线见 [docs/offline_deployment_guide.md](../docs/offline_deployment_guide.md)；
-> - 选型结论与文档地图见 [docs/storage_plan.md](../docs/storage_plan.md)；
+> - 当前生产存储底座已定版为 **OSS 对象存储卷 + ossfs 1.0**，运行在自建/离线 Kubernetes 集群，部署主线见 [docs/runbooks/offline_deployment_guide.md](../docs/runbooks/offline_deployment_guide.md)；
+> - 选型结论与文档地图见 [docs/architecture/storage_plan.md](../docs/architecture/storage_plan.md)；
 > - 重新启用本目录前必须另行评审，并先修正下文与当前代码不一致之处（尤其：**当前 Operator 删除 Workspace 时不会清理 OSS 前缀**，仅保留 PV/PVC；原第 9/12 节相关描述已按现状校正）。
 
-本目录是面向**阿里云 ACK 集群**的开箱部署包，存储底座采用 **OSS 对象存储卷（默认 ossfs 1.0 客户端，随机写安全；ossfs 2.0 作为读多写少场景的可选项）**。Agent（opencode）的 edit、编译、依赖安装均为随机写操作，ossfs 2.0 官方明示该场景不建议使用，故默认采用 ossfs 1.0。平台整体架构（Workspace Operator + API-Server + Ingress + CRD）与自建集群方案完全一致，本手册仅覆盖 ACK 环境的差异部分；组件原理见 [docs/deployment_architecture.md](../docs/deployment_architecture.md)。
+本目录是面向**阿里云 ACK 集群**的开箱部署包，存储底座采用 **OSS 对象存储卷（默认 ossfs 1.0 客户端，随机写安全；ossfs 2.0 作为读多写少场景的可选项）**。Agent（opencode）的 edit、编译、依赖安装均为随机写操作，ossfs 2.0 官方明示该场景不建议使用，故默认采用 ossfs 1.0。平台整体架构（Workspace Operator + API-Server + Ingress + CRD）与自建集群方案完全一致，本手册仅覆盖 ACK 环境的差异部分；组件原理见 [docs/architecture/deployment_architecture.md](../docs/architecture/deployment_architecture.md)。
 
 > **核心结论：ACK 已内置 OSS CSI 驱动（托管 csi-plugin）与 Nginx Ingress 组件，OSS 挂载能力开箱即用。无需部署 `deploy/oss/csi-*.yaml` 与 `deploy/ingress-deploy.yaml`，只需三个 YAML（Secret → StorageClass → 共享 PV/PVC）即可完成存储接入。**
 
@@ -291,7 +291,7 @@ Flannel 集群不支持，需 Terway + 网络策略能力；`kubectl get netpol 
 
 **Q6：还能用 NAS / 云盘吗？**
 
-可以但不推荐：`spec.storage.storageClass` 支持多存储类并存（如 ACK 内置 `alicloud-nas`），但 NAS/NFS 与 Local Path 已降级为附录备选（见 [storage_plan.md](../docs/storage_plan.md)），当前生产主线是 OSS + ossfs 1.0。所有存储类型的 PV 与 PVC 在 Workspace 删除时均予保留，不作自动清理；云盘为 RWO 块存储，跨节点漂移受限。
+可以但不推荐：`spec.storage.storageClass` 支持多存储类并存（如 ACK 内置 `alicloud-nas`），但 NAS/NFS 与 Local Path 已降级为附录备选（见 [storage_plan.md](../docs/architecture/storage_plan.md)），当前生产主线是 OSS + ossfs 1.0。所有存储类型的 PV 与 PVC 在 Workspace 删除时均予保留，不作自动清理；云盘为 RWO 块存储，跨节点漂移受限。
 
 ## 13. 卸载
 

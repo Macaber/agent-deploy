@@ -71,7 +71,7 @@
 - **可借鉴点**：直接参考 `LoopForge` 的 `internal/gitegress/gitegress.go` 模式，封装禁止代理、禁止自动重定向、在 `DialContext` 后校验真实远端 IP（拦截 RFC1918 / CGNAT / Link-local）的专用客户端。
 
 #### 3. 归档/快照排除规则与大小护栏（服务于数据迁移与冷备份）
-- **现状痛点**：本项目已定版 OSS + ossfs 1.0，最近也在开发 `cmd/oss-migrate-server` 等数据迁移工具，且 `docs/large_scale_optimization_todo.md`（Task 3.2）明确提到小文件元数据（如 `node_modules`、`pip cache`）对 ossfs 性能与 OSS QPS 的压力。
+- **现状痛点**：本项目已定版 OSS + ossfs 1.0，最近也在开发 `cmd/oss-migrate-server` 等数据迁移工具，且 `docs/design/large_scale_optimization_todo.md`（Task 3.2）明确提到小文件元数据（如 `node_modules`、`pip cache`）对 ossfs 性能与 OSS QPS 的压力。
 - **可借鉴点**：参考 `workspace_checkpoint.go` 的经验，在编写 Workspace 导出、迁移或跨区备份逻辑时，内置确定性的“可再生依赖缓存排除清单”（如 `node_modules`、`.cache`、`__pycache__`、`.next`）以及明确的流式分块与膨胀解压上限，避免把大量小文件带入迁移链路。
 
 #### 4. 打通 Agent 语义层 OTLP 遥测（补齐算力之外的成本监控）
@@ -81,7 +81,7 @@
 ### 🟡 中参考价值（视后续产品路线与落地约束按需采纳）
 
 #### 5. 单域名子路径反代 HTML/JS 改写方案（作为泛域名网关的备选方案）
-- **关联背景**：`docs/large_scale_optimization_todo.md` 的 **Task 1.4** 计划废除每实例独立 Ingress，收敛为 `*.workspace.domain` 泛域名网关。
+- **关联背景**：`docs/design/large_scale_optimization_todo.md` 的 **Task 1.4** 计划废除每实例独立 Ingress，收敛为 `*.workspace.domain` 泛域名网关。
 - **可借鉴点**：如果某些离线/政企生产环境无法申请或放通泛域名 DNS，只能通过单域名 + 路径前缀（如 `/ws/<name>/`）对外暴露内嵌 WebIDE，则可参考 `LoopForge` 的 `internal/preview/gateway.go` 对 HTML/CSS/JS 根路径重写、History API Shim 以及 `Referer` 兜底跳转的处理技巧。
 
 #### 6. 多 Coding CLI 与基础运行环境的分层解耦

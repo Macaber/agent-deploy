@@ -31,7 +31,7 @@ spec:
     storageClass: alicloud-oss # 当前生产定版：OSS + ossfs 1.0
 ```
 
-> 存储方案已定版为 **OSS 对象存储卷 + ossfs 1.0**（见 [storage_plan.md](storage_plan.md)）。NAS/NFS 与 Local Path 仅作为附录备选，不建议在新工作空间中指定。
+> 存储方案已定版为 **OSS 对象存储卷 + ossfs 1.0**（见 [storage_plan.md](../architecture/storage_plan.md)）。NAS/NFS 与 Local Path 仅作为附录备选，不建议在新工作空间中指定。
 
 ---
 
@@ -87,8 +87,8 @@ env:
 > * Operator 检测到 StorageClass 的 provisioner 为 `ossplugin.csi.alibabacloud.com`（或名称含 `oss`）时，会为该 Workspace 自动创建**静态 PV**（名称 `<workspace>-pv`，子路径固定 `/workspaces/<workspace-name>`，`ReadWriteMany`，`reclaimPolicy: Retain`），再创建精确绑定的 PVC `<workspace>-pvc`。
 > * 容器内 `/workspace` 挂载该 OSS 卷的 `workspace` 子路径；opencode 镜像还会额外挂载 `config` / `share` / `state` / `cache` 子路径。
 > * **删除 Workspace 不会删除 PV/PVC，也不会清空 OSS 数据**；如需彻底清理，必须由管理员显式删除 PVC/PV 并清理 OSS 前缀。
-> * 写入由 ossfs（1.0 客户端）异步上传；写完大文件后建议在容器内执行 `sync` 再停止工作空间，详见 [oss_storage_architecture.md](oss_storage_architecture.md) 第 5 节。
-> * NAS/NFS 与 Local Path 为附录备选方案（见 [offline_deployment_guide.md](offline_deployment_guide.md) 附录 A/B），不作为生产默认。
+> * 写入由 ossfs（1.0 客户端）异步上传；写完大文件后建议在容器内执行 `sync` 再停止工作空间，详见 [oss_storage_architecture.md](../architecture/oss_storage_architecture.md) 第 5 节。
+> * NAS/NFS 与 Local Path 为附录备选方案（见 [offline_deployment_guide.md](../runbooks/offline_deployment_guide.md) 附录 A/B），不作为生产默认。
 
 ---
 

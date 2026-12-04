@@ -1,6 +1,6 @@
 # Ingress 改造方案（实施稿）：Go 轻量统一入口网关（workspace-gateway）
 
-> **用途**：架构评审与实施指导，对应 [`scale_50k_plan.md`](./scale_50k_plan.md) 的 **任务包 B（P0 · 可立即独立并行）：废除单 Workspace 独立 Ingress + 按需/去 Service 化（路由层重构）**。[`scale_50k_plan.md`](./scale_50k_plan.md) 任务包 B 正文已同步为本稿结论。  
+> **用途**：架构评审与实施指导，对应 [`scale_50k_plan.md`](scale_50k_plan.md) 的 **任务包 B（P0 · 可立即独立并行）：废除单 Workspace 独立 Ingress + 按需/去 Service 化（路由层重构）**。[`scale_50k_plan.md`](scale_50k_plan.md) 任务包 B 正文已同步为本稿结论。  
 > **代码基线**：`main @ be50a5f`（已含任务包 A `fc599c2` 休眠短路与缓存裁剪、任务包 D `edaab1a` api-server/Portal 5 万级优化、`EGRESS_ENABLED=true`）。**实施分支**：`feat/workspace-gateway-xjw`。  
 > **目标规模**：存量 `50,000+` Workspace，同时在线 `2,000~5,000`（预留扩展至 `10,000+`），早高峰瞬时并发创建 / 唤醒 `500~1,000` 次。  
 > **核心原则**：**100% 保持现有业务功能、外层 Nginx 配置、`api-server` 探活与用户访问体验完全一致**；先用最小风险彻底消灭单 Workspace Ingress 与 `ingress-nginx` 过载，再平滑完成去 Service 化。
@@ -41,7 +41,7 @@
 
 ### 1.1 现网真实每一跳（代码与配置事实）
 
-根据 [`docs/network_flow_external_to_pod.md`](./network_flow_external_to_pod.md#L17-L162)、[`cmd/api-server/main.go`](../cmd/api-server/main.go#L496-L1249)、[`internal/controller/workspace_controller.go`](../internal/controller/workspace_controller.go#L1711-L1890)：
+根据 [`docs/architecture/network_flow_external_to_pod.md`](../architecture/network_flow_external_to_pod.md#L17-L162)、[`cmd/api-server/main.go`](../../cmd/api-server/main.go#L496-L1249)、[`internal/controller/workspace_controller.go`](../../internal/controller/workspace_controller.go#L1711-L1890)：
 
 ```text
 浏览器 / api-server 探活
@@ -70,19 +70,19 @@ Service <wsName>-svc（ClusterIP:80 → targetPort "http"）→ Workspace Pod :<
 
 | 类别 | 现网已有行为（代码依据） | `workspace-gateway` 等价实现 | 等价保证 |
 | :--- | :--- | :--- | :--- |
-| **域名 / Host 路由** | `getWorkspaceHost(ws.Name)` = `<wsName>.<WORKSPACE_DOMAIN>`（[`workspace_controller.go:2694`](../internal/controller/workspace_controller.go#L2694-L2700)） | 静态泛域名 Ingress `*.<WORKSPACE_DOMAIN>` → 网关按 `Host` 前缀 `<wsName>` 查内存路由表 | 完全一致 |
+| **域名 / Host 路由** | `getWorkspaceHost(ws.Name)` = `<wsName>.<WORKSPACE_DOMAIN>`（[`workspace_controller.go:2694`](../../internal/controller/workspace_controller.go#L2694-L2700)） | 静态泛域名 Ingress `*.<WORKSPACE_DOMAIN>` → 网关按 `Host` 前缀 `<wsName>` 查内存路由表 | 完全一致 |
 | **URI Path 语义** | Ingress `path: /, pathType: Prefix`，不改写 URI | 网关默认**原样透传 URI Path 与 QueryString**（含 `/ws/<user>/...` 与 `/<healthPath>`） | 完全一致 |
 | **Header / Cookie 透传** | 透传 `Host`、`Cookie`、`OA`、`WorkspaceUser`、`X-Canary`、`Upgrade`、`Connection`，追加 `X-Forwarded-*` | 原样保留原始 `Host` 与全部请求头/Cookie，追加 `X-Forwarded-For` / `X-Forwarded-Proto` / `X-Forwarded-Host` | 完全一致 |
-| **协议与端口** | `ssl-redirect: "false"`，Pod 端口取 `getWorkspaceContainerPort(ws)`（`Spec.Runtime.Port`，空时 nginx 镜像 `80`、其余 `8080`，[`workspace_controller.go:1902`](../internal/controller/workspace_controller.go#L1902-L1910)） | 网关直接提供 HTTP 入口不强制重定向；`endpointslice` 模式读端口 `http`，`pod` 模式复用完全相同的 `getWorkspaceContainerPort` 逻辑 | 完全一致 |
-| **连接超时** | `proxy-connect-timeout: "10"`（[`workspace_controller.go:1827`](../internal/controller/workspace_controller.go#L1827)） | 上游 `net.Dialer{Timeout: 10 * time.Second}`（可配） | 完全一致 |
-| **请求体大小** | `proxy-body-size: "100m"`（[`workspace_controller.go:1828`](../internal/controller/workspace_controller.go#L1828)） | `http.MaxBytesReader(w, r.Body, 100<<20)`（可配，超限返回 `413 Payload Too Large`） | 完全一致 |
-| **长连接超时（24h）** | `proxy-read-timeout: "86400"`、`proxy-send-timeout: "86400"`（[`workspace_controller.go:1829-1830`](../internal/controller/workspace_controller.go#L1829-L1830)） | 网关 HTTP Server `ReadHeaderTimeout: 15s`、`WriteTimeout: 0`（不掐断长连接）、`IdleTimeout: 86400s`；上游 `ResponseHeaderTimeout: 0`；前置静态 Ingress 同步配 `86400` | 完全一致 |
-| **流式零缓冲（SSE）** | `proxy-buffering: "off"`（[`workspace_controller.go:1831`](../internal/controller/workspace_controller.go#L1831)） | `httputil.ReverseProxy{FlushInterval: -1}` 立即刷出；响应保留 `X-Accel-Buffering: no`；前置静态 Ingress 同步配 `proxy-buffering: "off"` | 完全一致 |
-| **HTTP/1.1 & WebSocket** | `proxy-http-version: "1.1"`（[`workspace_controller.go:1832`](../internal/controller/workspace_controller.go#L1832)） | 上游 `http.Transport` 显式关闭 HTTP/2（`ForceAttemptHTTP2: false`、`TLSNextProto: map[string]func(...){}`），强制 HTTP/1.1，Go 原生透传 `101 Switching Protocols` 双向全双工流 | 完全一致 |
-| **并发连接数限制** | `limit-connections: "200"`（[`workspace_controller.go:1833`](../internal/controller/workspace_controller.go#L1833)） | 按 **`wsName` 维度**限制活跃并发连接数（默认 `200`，超限返回 `503`），修复原配置在反向代理后按源 IP 限流容易误杀全员的问题 | **优于现状** |
-| **失败重试** | `proxy-next-upstream: "error timeout invalid_header http_502 http_503"`、`proxy-next-upstream-tries: "3"`（[`workspace_controller.go:1834-1835`](../internal/controller/workspace_controller.go#L1834-L1835)） | 仅在**未向客户端写入任何响应字节**且请求为**幂等方法（GET/HEAD/OPTIONS/TRACE）**、无请求体、非 WebSocket 升级时，遇上游**建连失败 / 超时 / EOF** 最多重试 3 次（指数退避，每次重查最新路由表，后端已变更则不再重试）。上游应用自身返回的 `502/503` 属于应用响应，**原样透传不重试**（单 Pod 场景下对同一后端重试无意义，且避免把有意的 503 放大 3 倍） | 连接级故障行为一致；应用层响应更忠实 |
-| **探活状态码契约** | `doSingleProbe`（[`cmd/api-server/main.go:1238-1248`](../cmd/api-server/main.go#L1238-L1248)）：`200~399`、`401`、`403` 判定为“已连通目标应用”；`502`/`503`/`504`/`404` 判定为“路由未就绪继续轮询” | Workspace 不存在 / 休眠 / 启动中无 Ready 后端时，**统一返回 `503 Service Unavailable` + `Retry-After: 3`，绝不返回 `401/403`**；仅在命中 Ready 后端后且发生身份越权时才返回 `403` | **严格对齐，防止探活误判** |
-| **Workspace Status 字段** | `ws.Status.Endpoint` = `<wsName>.<WORKSPACE_DOMAIN>`，用于 Portal 展示及 `canShortCircuitIdleWorkspace`（[`workspace_controller.go:531`](../internal/controller/workspace_controller.go#L531)） | 开启 `--disable-per-workspace-ingress` 后仍计算并写回完全相同的 `ws.Status.Endpoint` | 完全一致 |
+| **协议与端口** | `ssl-redirect: "false"`，Pod 端口取 `getWorkspaceContainerPort(ws)`（`Spec.Runtime.Port`，空时 nginx 镜像 `80`、其余 `8080`，[`workspace_controller.go:1902`](../../internal/controller/workspace_controller.go#L1902-L1910)） | 网关直接提供 HTTP 入口不强制重定向；`endpointslice` 模式读端口 `http`，`pod` 模式复用完全相同的 `getWorkspaceContainerPort` 逻辑 | 完全一致 |
+| **连接超时** | `proxy-connect-timeout: "10"`（[`workspace_controller.go:1827`](../../internal/controller/workspace_controller.go#L1827)） | 上游 `net.Dialer{Timeout: 10 * time.Second}`（可配） | 完全一致 |
+| **请求体大小** | `proxy-body-size: "100m"`（[`workspace_controller.go:1828`](../../internal/controller/workspace_controller.go#L1828)） | `http.MaxBytesReader(w, r.Body, 100<<20)`（可配，超限返回 `413 Payload Too Large`） | 完全一致 |
+| **长连接超时（24h）** | `proxy-read-timeout: "86400"`、`proxy-send-timeout: "86400"`（[`workspace_controller.go:1829-1830`](../../internal/controller/workspace_controller.go#L1829-L1830)） | 网关 HTTP Server `ReadHeaderTimeout: 15s`、`WriteTimeout: 0`（不掐断长连接）、`IdleTimeout: 86400s`；上游 `ResponseHeaderTimeout: 0`；前置静态 Ingress 同步配 `86400` | 完全一致 |
+| **流式零缓冲（SSE）** | `proxy-buffering: "off"`（[`workspace_controller.go:1831`](../../internal/controller/workspace_controller.go#L1831)） | `httputil.ReverseProxy{FlushInterval: -1}` 立即刷出；响应保留 `X-Accel-Buffering: no`；前置静态 Ingress 同步配 `proxy-buffering: "off"` | 完全一致 |
+| **HTTP/1.1 & WebSocket** | `proxy-http-version: "1.1"`（[`workspace_controller.go:1832`](../../internal/controller/workspace_controller.go#L1832)） | 上游 `http.Transport` 显式关闭 HTTP/2（`ForceAttemptHTTP2: false`、`TLSNextProto: map[string]func(...){}`），强制 HTTP/1.1，Go 原生透传 `101 Switching Protocols` 双向全双工流 | 完全一致 |
+| **并发连接数限制** | `limit-connections: "200"`（[`workspace_controller.go:1833`](../../internal/controller/workspace_controller.go#L1833)） | 按 **`wsName` 维度**限制活跃并发连接数（默认 `200`，超限返回 `503`），修复原配置在反向代理后按源 IP 限流容易误杀全员的问题 | **优于现状** |
+| **失败重试** | `proxy-next-upstream: "error timeout invalid_header http_502 http_503"`、`proxy-next-upstream-tries: "3"`（[`workspace_controller.go:1834-1835`](../../internal/controller/workspace_controller.go#L1834-L1835)） | 仅在**未向客户端写入任何响应字节**且请求为**幂等方法（GET/HEAD/OPTIONS/TRACE）**、无请求体、非 WebSocket 升级时，遇上游**建连失败 / 超时 / EOF** 最多重试 3 次（指数退避，每次重查最新路由表，后端已变更则不再重试）。上游应用自身返回的 `502/503` 属于应用响应，**原样透传不重试**（单 Pod 场景下对同一后端重试无意义，且避免把有意的 503 放大 3 倍） | 连接级故障行为一致；应用层响应更忠实 |
+| **探活状态码契约** | `doSingleProbe`（[`cmd/api-server/main.go:1238-1248`](../../cmd/api-server/main.go#L1238-L1248)）：`200~399`、`401`、`403` 判定为“已连通目标应用”；`502`/`503`/`504`/`404` 判定为“路由未就绪继续轮询” | Workspace 不存在 / 休眠 / 启动中无 Ready 后端时，**统一返回 `503 Service Unavailable` + `Retry-After: 3`，绝不返回 `401/403`**；仅在命中 Ready 后端后且发生身份越权时才返回 `403` | **严格对齐，防止探活误判** |
+| **Workspace Status 字段** | `ws.Status.Endpoint` = `<wsName>.<WORKSPACE_DOMAIN>`，用于 Portal 展示及 `canShortCircuitIdleWorkspace`（[`workspace_controller.go:531`](../../internal/controller/workspace_controller.go#L531)） | 开启 `--disable-per-workspace-ingress` 后仍计算并写回完全相同的 `ws.Status.Endpoint` | 完全一致 |
 | **NetworkPolicy 入站** | 共享策略 `workspace-shared-network-policy` 与 `workspace-egress-v1` 均允许全量入站（`Ingress: [{}]` / 仅 `Egress`） | `workspace-gateway` Pod 直连 Workspace `PodIP:port` 不受拦截；若未来收紧入站策略，为带 `app=workspace-gateway` 标签的 Pod 放行即可 | 完全一致 |
 | **金丝雀灰度** | 外层 Nginx 按 Cookie `X-Canary` 将流量导向灰度集群 | 集群内网关独立工作，完全兼容多集群金丝雀架构 | 完全一致 |
 
@@ -188,7 +188,7 @@ type RouteTable struct {
 ```
 
 > **为什么步骤 3 必须在步骤 2 之后？**  
-> 因为 [`cmd/api-server/main.go:1242-1245`](../cmd/api-server/main.go#L1242-L1245) 中 `doSingleProbe` 将 `401/403` 视为“已到达目标应用（就绪）”。只有确保**无后端/未就绪一律先返回 `503`**，探活轮询才会正确等待 Pod Ready，绝不会提前放行未就绪实例。
+> 因为 [`cmd/api-server/main.go:1242-1245`](../../cmd/api-server/main.go#L1242-L1245) 中 `doSingleProbe` 将 `401/403` 视为“已到达目标应用（就绪）”。只有确保**无后端/未就绪一律先返回 `503`**，探活轮询才会正确等待 Pod Ready，绝不会提前放行未就绪实例。
 
 ### 2.4 双后端数据源设计（Phase 1 与 Phase 2 同一套网关）
 
@@ -212,7 +212,7 @@ type RouteTable struct {
 
 - **Watch 对象**：
   1. `Workspace`（同 Mode 1）。
-  2. `Pod`（`core/v1`）：LabelSelector 严格限定 **`app=workspace`**，Informer Transform 复用 [`cmd/main.go:352-364`](../cmd/main.go#L352-L364) 思路，仅保留 `ObjectMeta`（`Name`/`Namespace`/`UID`/`Labels`/`CreationTimestamp`/`DeletionTimestamp`）和 `Status`（`Phase`、`PodIP`、`Conditions` 中的 `Ready`），剥离庞大的 `PodSpec` 与 `ContainerStatuses`。
+  2. `Pod`（`core/v1`）：LabelSelector 严格限定 **`app=workspace`**，Informer Transform 复用 [`cmd/main.go:352-364`](../../cmd/main.go#L352-L364) 思路，仅保留 `ObjectMeta`（`Name`/`Namespace`/`UID`/`Labels`/`CreationTimestamp`/`DeletionTimestamp`）和 `Status`（`Phase`、`PodIP`、`Conditions` 中的 `Ready`），剥离庞大的 `PodSpec` 与 `ContainerStatuses`。
 - **收录与更新条件**：
   - 归属：`pod.Labels["workspace"] == ws.Name` 且 `pod.Namespace == ws.Namespace`；
   - 存活与就绪：`pod.DeletionTimestamp.IsZero()` && `pod.Status.Phase == corev1.PodRunning` && `pod.Status.PodIP != ""` && `PodReady == True`；
@@ -301,7 +301,7 @@ spec:
 
 ### 3.1 Phase 1：废除单 Workspace 独立 Ingress
 
-涉及文件：[`cmd/main.go`](../cmd/main.go)、[`internal/controller/workspace_controller.go`](../internal/controller/workspace_controller.go)。
+涉及文件：[`cmd/main.go`](../../cmd/main.go)、[`internal/controller/workspace_controller.go`](../../internal/controller/workspace_controller.go)。
 
 1. **新增启动参数 / 环境变量**：
    - `--disable-per-workspace-ingress`（env `DISABLE_PER_WORKSPACE_INGRESS`，默认 `false`，灰度验证后切 `true`）；
@@ -312,9 +312,9 @@ spec:
 2. **`reconcileIngress` 逻辑改动（约 10 行）**：
    - 若当前 Workspace 命中上述条件，直接返回 `getWorkspaceHost(ws.Name), nil`；
    - **不再执行 `uncachedReader().Get` / `Create` / `Update` Ingress**；
-   - `ws.Status.Endpoint` 照常写入 `<wsName>.<WORKSPACE_DOMAIN>`，[`canShortCircuitIdleWorkspace`](../internal/controller/workspace_controller.go#L518-L553) 与 `api-server` 逻辑零破坏。
+   - `ws.Status.Endpoint` 照常写入 `<wsName>.<WORKSPACE_DOMAIN>`，[`canShortCircuitIdleWorkspace`](../../internal/controller/workspace_controller.go#L518-L553) 与 `api-server` 逻辑零破坏。
    - **`workspacePredicate` 增加对该注解的比对**：注解增删必须触发 reconcile（否则去掉注解后 Operator 不会重建 Ingress，单用户回滚不成立）；只比较 `ai.example.com/unified-gateway` 这一个键，避免 `kubectl apply` 改写 `last-applied-configuration` 时全量 reconcile。
-3. **存量 `<ws>-ingress` 限速清理工具**（已实现：[`cmd/workspace-gateway-cleanup`](../cmd/workspace-gateway-cleanup/main.go)）：
+3. **存量 `<ws>-ingress` 限速清理工具**（已实现：[`cmd/workspace-gateway-cleanup`](../../cmd/workspace-gateway-cleanup/main.go)）：
    - 一次性 CLI / Job，按 **20~50 QPS 令牌桶**匀速删除带 `app=workspace` 标签的 `<ws>-ingress`；
    - **安全护栏**：
      - 显式排除静态泛域名 Ingress `workspace-unified-wildcard-ingress`（按名称 + 无 `workspace` 标签双重过滤）；
@@ -378,9 +378,9 @@ spec:
 
 1. **零影响部署**：部署 `workspace-gateway`（4 副本，`BACKEND_SOURCE=endpointslice`）→ 确认 `/readyz` 全就绪、路由表条目数与集群 Running Workspace 数一致 → 创建静态泛域名 Ingress `workspace-unified-wildcard-ingress`。此时所有老用户仍命中各自的精确 `<ws>-ingress`，**零影响**。
    - 镜像：联网环境 `make docker-build-workspace-gateway GATEWAY_IMG=...`；离线交付沿用现网方式 `make workspace-gateway-image VERSION=<v>` 生成 `deploy/workspace-gateway.tar`，节点 `docker load` 后把清单里的 `image:` 改成同版本号；
-   - 监控：把 [deploy/prometheus/prometheus-scrape.yaml](../deploy/prometheus/prometheus-scrape.yaml) 的 `workspace-gateway` job（或 [servicemonitor-workspace-gateway.yaml](../deploy/prometheus/servicemonitor-workspace-gateway.yaml)）接入 Prometheus，否则网关指标不会被采集（Service 已暴露 `metrics` 端口）；
+   - 监控：把 [deploy/prometheus/prometheus-scrape.yaml](../../deploy/prometheus/prometheus-scrape.yaml) 的 `workspace-gateway` job（或 [servicemonitor-workspace-gateway.yaml](../../deploy/prometheus/servicemonitor-workspace-gateway.yaml)）接入 Prometheus，否则网关指标不会被采集（Service 已暴露 `metrics` 端口）；
    - **外层 Nginx 按 Cookie `X-Canary` 把流量分到老集群 / 灰度集群**（见 §1.1 第 5 步），网关、泛域名 Ingress 与 Operator 开关都是**按集群**生效的：先在灰度集群完整走完 §5.2，再在老集群重复；两套集群之间没有共享状态。
-   - **Operator 新镜像（开关默认关，行为不变）用同一份 [`deploy/install.yaml`](../deploy/install.yaml) 直接 apply 到两个集群，不再按集群预填**：`EGRESS_PROTECTED_CIDRS` 已改为 `valueFrom` 读 `agent-deploy-system/workspace-egress-boundary`（与 egress-guard 同源），老集群自动拿到老集群网段、新集群拿到新集群网段。
+   - **Operator 新镜像（开关默认关，行为不变）用同一份 [`deploy/install.yaml`](../../deploy/install.yaml) 直接 apply 到两个集群，不再按集群预填**：`EGRESS_PROTECTED_CIDRS` 已改为 `valueFrom` 读 `agent-deploy-system/workspace-egress-boundary`（与 egress-guard 同源），老集群自动拿到老集群网段、新集群拿到新集群网段。
      - apply 前门禁（两集群各做一次，值必须非空且一致，**以线上现值为准**）：
        ```bash
        kubectl -n agent-deploy-system get cm workspace-egress-boundary -o jsonpath='{.data.EGRESS_PROTECTED_CIDRS}'; echo
@@ -433,7 +433,7 @@ spec:
 
 | # | 确认项 | 核查命令 / 方式 | 对方案的影响 |
 | :--- | :--- | :--- | :--- |
-| 1 | 生产外层 Nginx 的真实 `location /bocomwork/` 配置是否与 [`network_flow_external_to_pod.md`](./network_flow_external_to_pod.md#L99-L120) 完全一致 | 核对生产外层 Nginx 配置 | 确认到达集群入口的请求 100% 带 `Host: ws-<user>.bocomcode`，保证外层 Nginx 零改动 |
+| 1 | 生产外层 Nginx 的真实 `location /bocomwork/` 配置是否与 [`network_flow_external_to_pod.md`](../architecture/network_flow_external_to_pod.md#L99-L120) 完全一致 | 核对生产外层 Nginx 配置 | 确认到达集群入口的请求 100% 带 `Host: ws-<user>.bocomcode`，保证外层 Nginx 零改动 |
 | 2 | 集群内是否已存在其他 `*.bocomcode` 泛域名 Ingress 或未写 host 的 catch-all Ingress | 见 §6.3 第 2 条命令 | 避免与 `workspace-unified-wildcard-ingress` 冲突。✅ **UAT 已核实（2026-11-30）**：无泛域名、无 catch-all；**生产待核实** |
 | 3 | 生产集群 `POD_CIDR` 网段与 `ingress-nginx` 实际 resources / webhook 配置 | 见 §6.3 第 3 条命令 | 配置网关 `--allowed-pod-cidrs` SSRF 白名单；Phase 0 扩容需按线上真实值。🟡 UAT：1 副本、limits `2C/2Gi`（与 8.30 GiB 对不上，生产清单大概率不同）；**生产待核实** |
 | 4 | 是否有集群外/旁路系统直连 `<ws>-svc`（Phase 2 前置） | 运维与业务方确认 + 观测 CoreDNS 日志 | 决定 Phase 2 直接彻底去 Service，还是退回活跃态 Headless Service |
@@ -496,10 +496,10 @@ kubectl -n agent-deploy-system get networkpolicy
 
 ## 附：相关代码与文档索引
 
-- 总体 5 万规模规划（任务包 B）：[`docs/scale_50k_plan.md`](./scale_50k_plan.md#L78-L108)
-- 现网外部到 Pod 完整流量路径：[`docs/network_flow_external_to_pod.md`](./network_flow_external_to_pod.md)
-- Operator Ingress / Service 逻辑：[`internal/controller/workspace_controller.go`](../internal/controller/workspace_controller.go#L1711-L1890)
-- Operator 休眠稳态短路逻辑：[`internal/controller/workspace_controller.go`](../internal/controller/workspace_controller.go#L518-L553)
-- API-Server 探活与 URL 生成：[`cmd/api-server/main.go`](../cmd/api-server/main.go#L1136-L1249)、[`cmd/api-server/main.go`](../cmd/api-server/main.go#L1389-L1407)
-- API-Server 无锁缓存范式参考：[`cmd/api-server/workspace_cache.go`](../cmd/api-server/workspace_cache.go)
-- 现网 `ingress-nginx` 部署参考：[`deploy/ingress-deploy.yaml`](../deploy/ingress-deploy.yaml)
+- 总体 5 万规模规划（任务包 B）：[`docs/design/scale_50k_plan.md`](scale_50k_plan.md#L78-L108)
+- 现网外部到 Pod 完整流量路径：[`docs/architecture/network_flow_external_to_pod.md`](../architecture/network_flow_external_to_pod.md)
+- Operator Ingress / Service 逻辑：[`internal/controller/workspace_controller.go`](../../internal/controller/workspace_controller.go#L1711-L1890)
+- Operator 休眠稳态短路逻辑：[`internal/controller/workspace_controller.go`](../../internal/controller/workspace_controller.go#L518-L553)
+- API-Server 探活与 URL 生成：[`cmd/api-server/main.go`](../../cmd/api-server/main.go#L1136-L1249)、[`cmd/api-server/main.go`](../../cmd/api-server/main.go#L1389-L1407)
+- API-Server 无锁缓存范式参考：[`cmd/api-server/workspace_cache.go`](../../cmd/api-server/workspace_cache.go)
+- 现网 `ingress-nginx` 部署参考：[`deploy/ingress-deploy.yaml`](../../deploy/ingress-deploy.yaml)

@@ -1,7 +1,7 @@
 # Task 2.2 架构评估：直接编排裸 Pod（跳过 Deployment + ReplicaSet）
 
 > **性质**：纯架构评估。本次仅做代码盘点、K8s 语义推演与平台行为调研，**未修改任何代码、未在本地或集群上做实测**。
-> **评估对象**：[`internal/controller/workspace_controller.go`](../internal/controller/workspace_controller.go)（`reconcile` / `reconcileDeployment` / 相位判定 / 谓词 / `SetupWithManager`）
+> **评估对象**：[`internal/controller/workspace_controller.go`](../../internal/controller/workspace_controller.go)（`reconcile` / `reconcileDeployment` / 相位判定 / 谓词 / `SetupWithManager`）
 > **证据来源**：① 仓库代码逐行盘点；② [平台行为与风险调研](analysis/bare_pod_platform_behavior.md)（21 处已抓取的一手来源：K8s 官方文档、Controller 源码、cluster-autoscaler FAQ / 代码）。
 > **验证状态**：方案可实施性已从代码与平台语义上论证；**定量收益与行为等价性仍需按 §8 的验证方案实测确认后才能开启**。
 
@@ -13,7 +13,7 @@
 | :--- | :--- |
 | **技术上可行？** | ✅ 可行。Deployment + ReplicaSet 在本项目里只承重 4 件事（Pod 保活、Recreate 式重建、就绪信号、0/1 副本开关），且第 4 件本质就是"删/建 Pod"；这 4 件事都能由 Operator 用确定性逻辑等价重建（§4、§5）。其余 7 项能力（滚动升级、`maxSurge`、回滚、HPA、PDB、进度死线、`kubectl rollout`）在本负载上**全部是死重**。 |
 | **收益方向？** | ✅ 确定。每实例恒定少 2 个控制面对象（1 Deployment + 1 ReplicaSet）；5,000 实例即 **-10,000 个对象**（按 7 对象/实例口径 35,000→25,000，约 **-28.6%**；含 PV/Endpoints 的 9→7 口径约 **-22%**）。另叠加两项**结构性**收益：Deployment 与 RS 各存一份完整 PodSpec（模板冗余），以及 `revisionHistoryLimit=10` 造成的历史 RS 永久残留（详见 §7）。 |
-| **代价是什么？** | ⚠️ 自愈责任从"常驻多副本的 kube-controller-manager"转移到"我们的 Operator"。当前 [`config/manager/manager.yaml`](../config/manager/manager.yaml) 是 `replicas: 1` + leader election ⇒ **单副本，Operator 挂掉即所有实例无人保活**。这是本方案**唯一真正的可用性损失**，也是开启前的硬门槛。 |
+| **代价是什么？** | ⚠️ 自愈责任从"常驻多副本的 kube-controller-manager"转移到"我们的 Operator"。当前 [`config/manager/manager.yaml`](../../config/manager/manager.yaml) 是 `replicas: 1` + leader election ⇒ **单副本，Operator 挂掉即所有实例无人保活**。这是本方案**唯一真正的可用性损失**，也是开启前的硬门槛。 |
 | **是否建议做？** | **建议做，但要排在 Task 1.x / 4.x 之后，且必须先补齐 4 个前置条件**（§9）：Operator ≥2 副本、Cluster Autoscaler 放行、放弃 PDB 改主动排空流程、看板/成本口径切换。 |
 | **本次是否交付实现？** | ❌ 不交付代码。本文只回答"值不值得、能不能、有什么坑、怎么落地、怎么验证"。 |
 
@@ -34,7 +34,7 @@
 
 ## 3. 现状：一个 Workspace 的对象账本
 
-[`reconcile`](../internal/controller/workspace_controller.go#L143) 每轮收敛 5 类子资源。稳态下单个 Workspace 的集群对象：
+[`reconcile`](../../internal/controller/workspace_controller.go#L143) 每轮收敛 5 类子资源。稳态下单个 Workspace 的集群对象：
 
 | 对象 | 数量 | 归属 | 是否随本方案变化 |
 | :--- | :--- | :--- | :--- |
@@ -66,7 +66,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 1 | **Pod 保活**：Pod 对象消失（节点故障、驱逐、spot 回收、误删）后重建 | RS 控制器（kube-controller-manager，多副本常驻） | ✅ 硬依赖：控制器自身**从不重建 Pod** | 全篇无 Pod Create，只读 `deploy.Status.ReadyReplicas` |
 | 2 | **Recreate 式重建**：PodSpec 不可变字段变更时"先删旧再建新" | Deployment（`strategy: Recreate`） | ✅ 硬依赖：单写者工作区卷不允许两个进程并存 | `DeploymentStrategy{Type: RecreateDeploymentStrategyType}` |
-| 3 | **就绪信号**：推导 Workspace 相位 | Deployment `status.readyReplicas` | ✅ 硬依赖 | [`reconcile` 状态段](../internal/controller/workspace_controller.go#L328) |
+| 3 | **就绪信号**：推导 Workspace 相位 | Deployment `status.readyReplicas` | ✅ 硬依赖 | [`reconcile` 状态段](../../internal/controller/workspace_controller.go#L328) |
 | 4 | **0/1 副本开关**：睡眠/唤醒 | Deployment `spec.replicas` | ✅ 依赖（语义=删/建 Pod） | `computeDesiredReplicas`（Stopped / IdleTimeout） |
 | 5 | 级联 GC、Pod 归属 | RS 的 ownerRef 链 | ⚠️ Workspace 直接 ownerRef 即可替代 | `ctrl.SetControllerReference` |
 | 6 | 滚动升级 / `maxSurge` / `maxUnavailable` | Deployment（RollingUpdate） | ❌ 未使用 | 固定 `Recreate` |
@@ -141,7 +141,7 @@ PodSpec 绝大多数字段不可变（`env`/`command`/`args`/`volumes`/`volumeMo
 
 ### 5.7 不动的部分
 
-CRD 无需新增字段；Service / Ingress / PVC / 共享 NetworkPolicy / 相位枚举 / 指标口径全部不变；Pod 标签必须与现有 deployment 模式**完全一致**（`app=workspace`、`workspace=<name>`、`app.kubernetes.io/managed-by=workspace-operator`），从而 Service 选择器、Ingress 后端、共享 NetPol 纳管、Pod 字段索引（Task 1.5）全部免改。RBAC 需要把 `pods` 从 `get;list;watch` 扩到含 `create;delete`（[`config/rbac/role.yaml`](../config/rbac/role.yaml)）。
+CRD 无需新增字段；Service / Ingress / PVC / 共享 NetworkPolicy / 相位枚举 / 指标口径全部不变；Pod 标签必须与现有 deployment 模式**完全一致**（`app=workspace`、`workspace=<name>`、`app.kubernetes.io/managed-by=workspace-operator`），从而 Service 选择器、Ingress 后端、共享 NetPol 纳管、Pod 字段索引（Task 1.5）全部免改。RBAC 需要把 `pods` 从 `get;list;watch` 扩到含 `create;delete`（[`config/rbac/role.yaml`](../../config/rbac/role.yaml)）。
 
 ---
 
@@ -260,7 +260,7 @@ CRD 无需新增字段；Service / Ingress / PVC / 共享 NetworkPolicy / 相位
 2. **最硬的约束不是代码，是运维**：① Operator 必须从 1 副本升到 ≥2；② CA 必须放行 CRD-owned Pod 的缩容；③ drain 流程必须从 PDB 改为主动排空；④ 消费 `kube_deployment_*` 的平台看板/成本脚本需换口径。
 3. **收益是结构性的**：每实例恒定 -2 个对象（5,000 实例 -10,000），叠加历史 RS 残留（最多 -45,000）、模板冗余（-2 份 PodSpec/实例）、以及 Deployment/RS 控制器侧负载归零。
 4. **建议节奏**：排在 Task 1.x / 4.x（止血）之后；先 P0/P1，灰度达标后再考虑新集群默认。**不要在没有 Operator HA 的集群上开启。**
-5. **零风险前置动作（已实施）**：`workspaceRevisionHistoryLimit = 2` 已写入控制器——创建路径显式设置、更新路径收敛存量 Deployment（[workspace_controller.go](../internal/controller/workspace_controller.go)），并有用例守护"收敛一次后稳态不再写"。该改动**不修改 Pod 模板**，因此不会触发任何 Workspace 重启；kube-controller-manager 会在各自下一次同步时回收超额的历史 ReplicaSet。
+5. **零风险前置动作（已实施）**：`workspaceRevisionHistoryLimit = 2` 已写入控制器——创建路径显式设置、更新路径收敛存量 Deployment（[workspace_controller.go](../../internal/controller/workspace_controller.go)），并有用例守护"收敛一次后稳态不再写"。该改动**不修改 Pod 模板**，因此不会触发任何 Workspace 重启；kube-controller-manager 会在各自下一次同步时回收超额的历史 ReplicaSet。
 6. **本次交付边界**：只输出评估与验证方案；**未改代码、未启动任何集群**。若需要，我可以按 §8.1 的用例清单与 §5 设计，走正常变更流程提交实现 PR。
 
 ---

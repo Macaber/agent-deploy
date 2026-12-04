@@ -211,9 +211,9 @@ flowchart LR
 5. **单 Workspace 级 `spec.networkPolicy.{blockedCIDRs,allowedCIDRs,allowedNamespaces}` 已废弃且被忽略**：当前采用**命名空间级共享策略**，单实例自定义规则会触发 Warning 事件 `NetworkPolicyOverridden` 并被忽略；全局例外请用 `NETPOL_ALLOWED_NAMESPACES`（legacy）或统一出站白名单（allowlist）。
 6. **`deploy/install.yaml` 里的 `EGRESS_ENABLED` 必须与线上一致，且 `__CLUSTER_PROTECTED_CIDRS__` 是刻意留的占位符**：直接拿未替换的模板或旧版 `install.yaml` 执行 `kubectl apply` 会导致**静默关闭出站接管**或所有 allowlist 调谐报错。
 7. **`workspace-operator` 缓存里的 Deployment 没有容器 Spec**：为了压降 5 万存量下的内存，Informer 缓存会剥离 Pod `Spec` 和 Deployment `Template.Spec`（仅留 `spec-hash` 注解与 `SecurityContext`）。任何修改 Deployment 的逻辑必须经由 `APIReader` 直连回源。
-8. **目前生产仍是 Deployment 模式 + 每 Workspace 独立 Ingress/Service**：`docs/scale_50k_plan.md` 中任务包 A（Operator 缓存与休眠短路）和 D（API-Server 5 万级优化）已上线；任务包 B（统一动态网关去 Ingress/Service）、C（裸 Pod 编排）、F（多 Bucket/JuiceFS）尚在设计或待实施阶段。
+8. **目前生产仍是 Deployment 模式 + 每 Workspace 独立 Ingress/Service**：`docs/design/scale_50k_plan.md` 中任务包 A（Operator 缓存与休眠短路）和 D（API-Server 5 万级优化）已上线；任务包 B（统一动态网关去 Ingress/Service）、C（裸 Pod 编排）、F（多 Bucket/JuiceFS）尚在设计或待实施阶段。
 9. **`api-server` 文档与实际代码的三处差异**：
-   - `docs/api_manual.md` 写 `/api/workspaces*` 受登录鉴权保护，但实际代码仅对 `/api/egress/*` 和 `/api/workspaces/batch-restart` 启用 `requireAuth`，普通 `/api/workspaces*` 均为公开接口；
+   - `docs/reference/api_manual.md` 写 `/api/workspaces*` 受登录鉴权保护，但实际代码仅对 `/api/egress/*` 和 `/api/workspaces/batch-restart` 启用 `requireAuth`，普通 `/api/workspaces*` 均为公开接口；
    - 文档写创建/唤醒轮询超时 90s，实际代码 `WORKSPACE_POLL_TIMEOUT` 默认 **30s**（Ingress `proxy-read-timeout` 为 90s）；
    - 文档写缓存 1 分钟 resync，实际代码已放宽至 **15 分钟**。
 10. **关闭 Workspace 存在极短的异步刷盘丢尾风险**：Workspace Pod 的 `terminationGracePeriodSeconds` 仅为 **2 秒**，且没有 `preStop` 执行 `sync`，而 `ossfs 1.0` 为异步上传；大文件未关闭或仍在后台上传时立即点“停止”，可能丢失尾部数据。
@@ -671,7 +671,7 @@ sequenceDiagram
   # 3. 查 reload 频率与 webhook 报错
   kubectl -n ingress-nginx logs -l app.kubernetes.io/component=controller --since=10m | grep -iE "reloading|error|webhook|oom" | tail -n 50
   ```
-- **中期/长期治本方向**：短期可扩容 `ingress-nginx` 副本与内存、配置 `worker-shutdown-timeout` 限制老 Worker 存活时间；长期落地 `docs/scale_50k_plan.md` 任务包 B（统一动态网关，彻底废除单 Workspace 独立 Ingress）。
+- **中期/长期治本方向**：短期可扩容 `ingress-nginx` 副本与内存、配置 `worker-shutdown-timeout` 限制老 Worker 存活时间；长期落地 `docs/design/scale_50k_plan.md` 任务包 B（统一动态网关，彻底废除单 Workspace 独立 Ingress）。
 
 #### 故障 N2：WebSocket / SSE 长连接频繁中断
 - **常见根因**：
@@ -1078,7 +1078,7 @@ max(workspace_running_instances) > 4500
 
 ### 8.2 生产升级门禁红线与安全回退手册
 
-结合历次生产投产复盘（`docs/deploy/v1.0.45-production-runbook.md` & `egress-production-runbook.md`），以下 6 条为**一票否决红线**：
+结合历次生产投产复盘（`docs/runbooks/releases/v1.0.45-production-runbook.md` & `egress-production-runbook.md`），以下 6 条为**一票否决红线**：
 
 1. **严禁直接手改 `deploy/install.yaml`**：必须改源头 `config/manager/manager.yaml` 后重新生成，且按集群替换 `__CLUSTER_PROTECTED_CIDRS__` 占位符（`grep "__CLUSTER" install-<cluster>.yaml` 必须无输出）。
 2. **离线导镜像必须带 `-n k8s.io`**：`ctr -n k8s.io images import <file>.tar`，且需覆盖所有可能调度到的节点（`docker load` 对 kubelet 无效）。

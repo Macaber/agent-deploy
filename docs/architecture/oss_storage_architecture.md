@@ -25,7 +25,7 @@
 ![OSS 工作空间存储四组件架构](oss-csi-architecture.png)
 
 - 交互式版本：[oss-csi-architecture.html](oss-csi-architecture.html)
-- 图表源文件（Archify candidate）：[`../.archify/architecture-oss-csi-20261103-150236/candidate.json`](../.archify/architecture-oss-csi-20261103-150236/candidate.json)
+- 图表源文件（Archify candidate）：[`../.archify/architecture-oss-csi-20261103-150236/candidate.json`](../../.archify/architecture-oss-csi-20261103-150236/candidate.json)
 
 图中包含四个核心组件，以及两个理解调用链所必需的角色：
 
@@ -328,7 +328,7 @@ ossfs 是 FUSE 文件系统，**写入是异步的**：
 
 `idleTimeout` 到期后，Controller 同样通过 `computeDesiredReplicas` 把副本数缩到 0（`internal/controller/workspace_controller.go:1298-1318`），走的是和手动停止相同的终止流程，因此有相同的 flush 窗口。
 
-注意：`idleTimeout` **不是**“检测用户停止操作后的闲置”，而是“自 `lastActiveTime` 起的最大运行窗口”；`lastActiveTime` 不会因业务 HTTP 流量自动刷新（见 `docs/workspace_user_manual.md:48`）。
+注意：`idleTimeout` **不是**“检测用户停止操作后的闲置”，而是“自 `lastActiveTime` 起的最大运行窗口”；`lastActiveTime` 不会因业务 HTTP 流量自动刷新（见 `docs/reference/workspace_user_manual.md:48`）。
 
 ---
 
@@ -372,9 +372,9 @@ kubectl get workspace ws-<id> -o jsonpath='{.status.phase}'
 
 更多部署细节见：
 
-- [`docs/offline_deployment_guide.md`](offline_deployment_guide.md)（主线：OSS + ossfs 1.0）
-- [`docs/storage_plan.md`](storage_plan.md)（存储方案定版结论）
-- [`deploy-ack/README.md`](../deploy-ack/README.md)（**附录 C：ACK 部署包，暂不启用**）
+- [`docs/runbooks/offline_deployment_guide.md`](../runbooks/offline_deployment_guide.md)（主线：OSS + ossfs 1.0）
+- [`docs/architecture/storage_plan.md`](storage_plan.md)（存储方案定版结论）
+- [`deploy-ack/README.md`](../../deploy-ack/README.md)（**附录 C：ACK 部署包，暂不启用**）
 - [`docs/storage_migration_guide.md`](storage_migration_guide.md)
 
 ---
@@ -400,7 +400,7 @@ kubectl get workspace ws-<id> -o jsonpath='{.status.phase}'
 | 删除 Workspace 不清理 PV/PVC | `internal/controller/workspace_controller.go:164-169` |
 | 停止接口 | `cmd/api-server/main.go:903-948` |
 | 前端停止调用 | `web/portal/src/lib/api.ts:84-86`、`web/portal/src/store.ts:539-546` |
-| Workspace 用户手册（Stopped/IdleTimeout） | `docs/workspace_user_manual.md:48`、`:168` |
+| Workspace 用户手册（Stopped/IdleTimeout） | `docs/reference/workspace_user_manual.md:48`、`:168` |
 | OSS 迁移脚本（一次性） | `hack/migrate-localpath-to-oss.sh` |
 
 ---
@@ -409,10 +409,10 @@ kubectl get workspace ws-<id> -o jsonpath='{.status.phase}'
 
 | 产物 | 路径 |
 |---|---|
-| 架构图 PNG（本文嵌入） | [`docs/oss-csi-architecture.png`](oss-csi-architecture.png) |
-| 交互式 HTML | [`docs/oss-csi-architecture.html`](oss-csi-architecture.html) |
-| Archify 图表源 | [`../.archify/architecture-oss-csi-20261103-150236/candidate.json`](../.archify/architecture-oss-csi-20261103-150236/candidate.json) |
-| 校验回执 | [`../.archify/architecture-oss-csi-20261103-150236/oss-csi-architecture.finalize.json`](../.archify/architecture-oss-csi-20261103-150236/oss-csi-architecture.finalize.json) |
+| 架构图 PNG（本文嵌入） | [`docs/architecture/oss-csi-architecture.png`](oss-csi-architecture.png) |
+| 交互式 HTML | [`docs/architecture/oss-csi-architecture.html`](oss-csi-architecture.html) |
+| Archify 图表源 | [`../.archify/architecture-oss-csi-20261103-150236/candidate.json`](../../.archify/architecture-oss-csi-20261103-150236/candidate.json) |
+| 校验回执 | [`../.archify/architecture-oss-csi-20261103-150236/oss-csi-architecture.finalize.json`](../../.archify/architecture-oss-csi-20261103-150236/oss-csi-architecture.finalize.json) |
 
 图表校验：`validate` / `deliver` / `check` / `browser-check` 全部通过；未做人工视觉审查。
 

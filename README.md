@@ -2,7 +2,7 @@
 
 基于 Kubernetes 自定义资源（CRD `workspaces.ai.example.com`）构建的企业级 **Agent 云端工作空间托管平台**。围绕 `Workspace` 声明式 API，系统集成了 **Workspace Operator 控制器**、**API-Server 网关与内置 Web Portal**、**南北向入站路由（Ingress-Nginx）**、**统一出站双防线控制（Envoy + NetworkPolicy + iptables SSRF Guard）**、**OSS CSI + ossfs 1.0 持久化存储底座**、**数据迁移服务（LocalPath→OSS / OSS→OSS）** 以及 **Prometheus/Grafana 可观测性体系**，面向数万存量、数千并发在线 Agent 工作空间场景打造。
 
-> **新接手项目 / 生产值班必读**：完整的系统架构图解、各组件内部机制与全链路生产排障实战指南请直接阅读 **[生产架构全景与排障实战手册](docs/production_architecture_and_troubleshooting.md)**。
+> **新接手项目 / 生产值班必读**：完整的系统架构图解、各组件内部机制与全链路生产排障实战指南请直接阅读 **[生产架构全景与排障实战手册](docs/architecture/production_architecture_and_troubleshooting.md)**。
 
 ---
 
@@ -140,7 +140,7 @@ flowchart TB
 │   └── egress-production-inspect.sh # 生产出站只读体检脚本
 ├── deploy-ack/                    # 阿里云 ACK 参考包（暂不启用）
 ├── hack/                          # 诊断与辅助脚本（含 debug-workspace-startup.sh 全链路耗时采集脚本）
-├── docs/                          # 全量架构、运维、排障、升级手册（见下方文档地图）
+├── docs/                          # 分类文档中心（架构/设计/参考手册/Runbook/合规，索引见 docs/README.md）
 ├── test/                          # 端到端测试（Kind E2E）与出站测试夹具
 ├── Dockerfile*                    # 各组件容器镜像构建文件（operator/api-server/egress-guard/egress-sync/migrate*）
 └── Makefile                       # 代码生成、单测、前端构建、跨平台镜像与离线 tar 打包入口
@@ -150,31 +150,34 @@ flowchart TB
 
 ## 文档地图（快速索引）
 
+> **完整分类索引（含 26 份文档状态与角色入口）**：**[docs/README.md](docs/README.md)**
+
 ### 1. 架构总览与生产排障（推荐起点）
-- **[生产架构全景与排障实战手册](docs/production_architecture_and_troubleshooting.md)** — **接手项目与生产值班首选**：含 10+ 架构/状态机/时序/排障决策树图表，覆盖 `workspace-operator`、`api-server`、入站/出站网络、OSS 存储、Agent Pod 与监控全链路排障。
-- [系统部署架构与组件职责](docs/deployment_architecture.md) — 基础组件协作概览。
-- [5 万存量与数千并发改造执行方案](docs/scale_50k_plan.md) — 大规模瓶颈分析与 A~G 任务包演进路线（A、D 已落地）。
-- [统一动态网关设计方案（规划中）](docs/workspace_gateway_design.md) & [裸 Pod 编排评估](docs/bare_pod_orchestration_evaluation.md) — 下一阶段路由与计算瘦身设计。
+- **[生产架构全景与排障实战手册](docs/architecture/production_architecture_and_troubleshooting.md)** — **接手项目与生产值班首选**：含 10+ 架构/状态机/时序/排障决策树图表，覆盖 `workspace-operator`、`api-server`、入站/出站网络、OSS 存储、Agent Pod 与监控全链路排障。
+- [系统部署架构与组件职责](docs/architecture/deployment_architecture.md) — 基础组件协作概览。
+- [5 万存量与数千并发改造执行方案](docs/design/scale_50k_plan.md) — 大规模瓶颈分析与 A~G 任务包演进路线（A、D 已落地）。
+- [统一入口网关设计方案（实施稿）](docs/design/workspace_gateway_design.md) & [裸 Pod 编排评估](docs/design/bare_pod_orchestration_evaluation.md) — 下一阶段路由与计算瘦身设计。
 
 ### 2. 使用与接口参考
-- [Workspace CRD 参数与状态手册](docs/workspace_user_manual.md) — `Workspace` Spec/Status 字段说明与示例。
-- [API-Server 接口调用手册](docs/api_manual.md) — REST API 参数与响应示例。
+- [Workspace CRD 参数与状态手册](docs/reference/workspace_user_manual.md) — `Workspace` Spec/Status 字段说明与示例。
+- [API-Server 接口调用手册](docs/reference/api_manual.md) — REST API 参数与响应示例。
 
 ### 3. 网络与安全专题
-- [入站网络流量全路径（外部 → Agent Pod）](docs/network_flow_external_to_pod.md) — 外层 Nginx、Ingress-Nginx、Service 与大规模 Reload 瓶颈解析。
-- [出站网络与统一白名单架构（Agent Pod → 外部）](docs/network_flow_pod_to_external.md) — Envoy 正向代理、Calico NetworkPolicy 与 `egress-guard` 防 SSRF 原理。
-- [Workspace 非 Root 化迁移 Runbook](docs/workspace-nonroot-migration.md) — UID 10001 切换顺序、存量 PV 重建铁律与回滚方案。
+- [入站网络流量全路径（外部 → Agent Pod）](docs/architecture/network_flow_external_to_pod.md) — 外层 Nginx、Ingress-Nginx、Service 与大规模 Reload 瓶颈解析。
+- [出站网络与统一白名单架构（Agent Pod → 外部）](docs/architecture/network_flow_pod_to_external.md) — Envoy 正向代理、Calico NetworkPolicy 与 `egress-guard` 防 SSRF 原理。
+- [Workspace 非 Root 化迁移 Runbook](docs/runbooks/workspace-nonroot-migration.md) — UID 10001 切换顺序、存量 PV 重建铁律与回滚方案。
 
 ### 4. 存储与数据迁移专题
-- [存储方案定版结论（权威）](docs/storage_plan.md) — OSS + ossfs 1.0 选型结论与固定参数。
-- [OSS 运行期四组件架构与排障](docs/oss_storage_architecture.md) — `csi-controller-oss`、`csi-plugin-oss`、FUSE Pod 链路与关闭丢数据风险分析。
-- [migrate-server 使用指南（LocalPath → OSS）](docs/migrate-server-guide.md) — DaemonSet 节点级数据迁移与清理。
-- [oss-migrate-server 使用指南（OSS → OSS）](docs/oss-migrate-server-guide.md) — OSS 跨前缀/跨 Bucket 同步服务。
+- [存储方案定版结论（权威）](docs/architecture/storage_plan.md) — OSS + ossfs 1.0 选型结论与固定参数。
+- [OSS 运行期四组件架构与排障](docs/architecture/oss_storage_architecture.md) — `csi-controller-oss`、`csi-plugin-oss`、FUSE Pod 链路与关闭丢数据风险分析。
+- [migrate-server 使用指南（LocalPath → OSS）](docs/reference/migrate-server-guide.md) — DaemonSet 节点级数据迁移与清理。
+- [oss-migrate-server 使用指南（OSS → OSS）](docs/reference/oss-migrate-server-guide.md) — OSS 跨前缀/跨 Bucket 同步服务。
 
 ### 5. 生产部署、升级与监控 Runbook
-- [离线生产部署指南](docs/offline_deployment_guide.md) — 从零搭建离线集群（OSS CSI + Ingress + Operator + API-Server；附录含 Local/NFS/ACK）。
-- [统一出站控制投产手册](docs/deploy/egress-production-runbook.md) — 首次安装 `workspace-egress` 与开启接管全步骤。
-- [v1.0.45 双集群升级投产手册](docs/deploy/v1.0.45-production-runbook.md) — HA 2 副本升级、门禁 diff checklist 与回退标准流程。
+- [离线生产部署指南](docs/runbooks/offline_deployment_guide.md) — 从零搭建离线集群（OSS CSI + Ingress + Operator + API-Server；附录含 Local/NFS/ACK）。
+- [v1.0.46 升级与网关投产手册](docs/runbooks/releases/v1.0.46-production-runbook.md) — 先部署验收 `workspace-gateway` + 泛域名 Ingress，再升级 Operator v1.0.46。
+- [v1.0.45 双集群升级投产手册（已封板）](docs/runbooks/releases/v1.0.45-production-runbook.md) — HA 2 副本升级、门禁 diff checklist 与回退标准流程。
+- [统一出站控制投产手册（已封板）](docs/runbooks/releases/egress-production-runbook.md) — 首次安装 `workspace-egress` 与开启接管全步骤。
 - [Prometheus 接入手册](deploy/prometheus/README.md) & [Grafana 看板说明](deploy/grafana/README.md) — 监控抓取、指标口径与告警 PromQL。
 
 ---
@@ -231,7 +234,7 @@ ctr -n k8s.io images ls | grep -E "workspace-operator|api-server"
 
 ### 部署与卸载概览
 
-> 生产环境首次安装请按 [docs/offline_deployment_guide.md](docs/offline_deployment_guide.md) 顺序执行；版本升级前**务必先执行 `kubectl diff`** 核对 `EGRESS_ENABLED`、`EGRESS_PROTECTED_CIDRS` 与内存资源值（详见 [docs/deploy/v1.0.45-production-runbook.md](docs/deploy/v1.0.45-production-runbook.md)）。
+> 生产环境首次安装请按 [docs/runbooks/offline_deployment_guide.md](docs/runbooks/offline_deployment_guide.md) 顺序执行；版本升级前**务必先执行 `kubectl diff`** 核对 `EGRESS_ENABLED`、`EGRESS_PROTECTED_CIDRS` 与内存资源值（详见 [docs/runbooks/releases/v1.0.45-production-runbook.md](docs/runbooks/releases/v1.0.45-production-runbook.md)）。
 
 ```bash
 # 1. 部署 OSS CSI 存储底座（Secret -> Plugin -> Controller -> StorageClass）
@@ -268,7 +271,7 @@ make uninstall
 
 遇到 Workspace 启动慢、卡 `Starting`、网络不通或存储异常时：
 
-1. **查阅全景排障手册**：[docs/production_architecture_and_troubleshooting.md](docs/production_architecture_and_troubleshooting.md)
+1. **查阅全景排障手册**：[docs/architecture/production_architecture_and_troubleshooting.md](docs/architecture/production_architecture_and_troubleshooting.md)
 2. **一键抓取停→启三段耗时与全量证据包**（调度+FUSE 挂载 vs 应用初始化+探针）：
    ```bash
    # 终端 1：启动实时监听

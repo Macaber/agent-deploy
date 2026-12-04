@@ -8,7 +8,7 @@
 > - Ingress 控制器部署：`deploy/ingress-deploy.yaml`
 > - Operator 动态创建 Service / Ingress：`internal/controller/workspace_controller.go`
 > - API-Server 创建 / 唤醒 / 停止 / 探活：`cmd/api-server/main.go`
-> - 规模瓶颈分析：`docs/large_scale_optimization_todo.md`
+> - 规模瓶颈分析：`docs/design/large_scale_optimization_todo.md`
 
 ---
 
@@ -245,7 +245,7 @@ workspace ws-userN    →  Ingress ws-userN-ingress
 > **N 个 workspace = 同一份 nginx.conf 里的 N 个 server 块。任何一次 workspace 的创建 / 删除 / 规格变化，
 > 都会导致整份 nginx.conf 重新生成 + 全量 `reload`。**
 
-仓库自带的分析已经点明这一点（`docs/large_scale_optimization_todo.md`）：
+仓库自带的分析已经点明这一点（`docs/design/large_scale_optimization_todo.md`）：
 
 > 「网络与路由：每个 Workspace 独立维护 1 个 Ingress → 5,000 个 Ingress 导致 Nginx 配置文件膨胀数十 MB，
 > 频繁变更引发无休止的 `nginx -s reload`，长连接（WebIDE WebSocket）频繁断连。」
@@ -339,7 +339,7 @@ graph LR
     style G fill:#ffd7d7,stroke:#c92a2a
 ```
 
-具体量化（结合 `docs/large_scale_optimization_todo.md` 的目标 3,000~5,000 workspace）：
+具体量化（结合 `docs/design/large_scale_optimization_todo.md` 的目标 3,000~5,000 workspace）：
 
 - **对象数**：每个 workspace 7~9 个关联对象（Deployment/RS/Pod/Service/Ingress/NetPol/PVC…），5,000 实例 →
   **3.5 万 ~ 4.5 万个对象**，apiserver/etcd 内存与 watch 回放压力显著上升。
@@ -439,7 +439,7 @@ stateDiagram-v2
 | workspace 命名 `ws-<userId>` / API 路由 | `cmd/api-server/main.go:385,438,920-1020` |
 | 创建/唤醒时 Ingress 探活 | `cmd/api-server/main.go:785-880` |
 | `WORKSPACE_DOMAIN=bocomcode` | `config/manager/manager.yaml:99-100` |
-| 规模瓶颈与优化待办 | `docs/large_scale_optimization_todo.md` |
+| 规模瓶颈与优化待办 | `docs/design/large_scale_optimization_todo.md` |
 
 ## 附录 B：本文与现有文档的边界
 
