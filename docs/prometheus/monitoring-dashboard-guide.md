@@ -1,311 +1,316 @@
 # 监控看板使用指南
 
-> 适用对象：值班运维、支持、研发  
-> 覆盖看板：`Workspace Operator - 规模与调谐水位`、`Workspace Gateway - 统一入口网关与实例分布`  
-> 目标：3 分钟内回答三个问题——**是不是故障、故障在哪一层、下一步查什么。**
+> **适用对象**：值班运维、一线支持、研发  
+> **覆盖看板**：`Workspace Gateway - 统一入口网关与实例分布`（数据面） · `Workspace Operator - 规模与调谐水位`（控制面）  
+> **使用目标**：先认识两张看板的各个模块，再在 3 分钟内回答三个问题——**是不是故障、故障在哪一层、下一步查什么。**
 
 ---
 
-## 0. 先记住这 5 句话
+## 1. 看板全景：先知道去哪看
 
-1. `reason=ok` 表示**网关转发成功**，状态码是应用自己返回的；其他 reason 才是网关拒绝。
-2. 低流量下不要看 5xx **百分比**，先看**每秒错误数**和 `reason`。
-3. `NotReady` 路由 = 休眠/停止的智能体，**不是故障**。
-4. 同一个集群的 4 个网关副本，路由表应该基本一致；差 1～2 条是瞬态，通常 15 秒内收敛。
-5. 先看入口健康，再看错误归因，最后才看后端和控制面。
+系统监控分为**数据面（Gateway 看板）**与**控制面（Operator 看板）**两张看板，职责边界清晰：
 
----
+```mermaid
+flowchart LR
+    User["用户 / 探活流量"] --> GW["数据面：Workspace Gateway 看板<br/>看入口健康、负载均衡、状态码/reason、延迟与路由表"]
+    GW -.->|"转发到 Ready PodIP"| Pod["Workspace Pod"]
+    OP["控制面：Workspace Operator 看板<br/>看实例规模、启动耗时、调谐队列、APIServer 与主备高可用"] -.->|"编排生命周期"| Pod
+```
 
-## 1. 三个基础概念
+### 1.1 两张看板模块总览
 
-### 1.1 `reason` 是什么
+| 看板 | 模块（Grafana 分区） | 核心职责：这个模块回答什么问题 | 跳转 |
+| :--- | :--- | :--- | :---: |
+| **Gateway（数据面）** | **1. 总览与实例健康** | 网关 4 个副本是否全活、当前流量/连接/路由总盘子如何 | [§2.1](#21-总览与实例健康) |
+| **Gateway（数据面）** | **2. 各实例负载均衡对比（按 Pod 拆分）** | 流量与长连接是否打匀、4 个副本路由表是否一致 | [§2.2](#22-各实例负载均衡对比按-pod-拆分) |
+| **Gateway（数据面）** | **3. 流量状态码、路由延迟与错误归因** | 报错是网关拒的还是应用返的？路由查找快不快？ | [§2.3](#23-流量状态码路由延迟与错误归因) |
+| **Gateway（数据面）** | **4. 路由表重建与控制面同步** | 路由快照刷新是否异常抖动、有无跨命名空间重名冲突 | [§2.4](#24-路由表重建与控制面同步) |
+| **Gateway（数据面）** | **5. 各实例进程资源与 Go 运行时** | 网关自身是否临近 2Gi/2Core 上限、有无协程或 FD 泄漏 | [§2.5](#25-各实例进程资源与-go-运行时2gi--1600mib--2-core-上限) |
+| **Operator（控制面）** | **1. 工作空间规模** | 存量多少、在线多少、启动慢不慢、有没有卡死、迁移进度如何 | [§3.1](#31-工作空间规模) |
+| **Operator（控制面）** | **2. 调谐引擎** | 队列积不积压、Worker 够不够、慢在哪个子阶段、有没有错误/Panic | [§3.2](#32-调谐引擎) |
+| **Operator（控制面）** | **3. APIServer 交互与限流** | 调 K8s 接口是否遇到 429/5xx 或客户端本地 QPS 限流 | [§3.3](#33-apiserver-交互与限流) |
+| **Operator（控制面）** | **4. 进程资源与高可用** | Operator 内存是否逼近 4Gi、主备 Leader 与缓存同步是否健康 | [§3.4](#34-进程资源与高可用4gi--3200mib-上限) |
+| **Operator（控制面）** | **5. 统一网关 workspace-gateway（默认折叠）** | 在 Operator 看板内就地联动查看网关核心指标 | [§3.5](#35-统一网关-workspace-gateway默认折叠) |
 
-网关每次请求都会记录一个决策原因，通常和状态码一起看：
+### 1.2 看图前必知的 5 条口径
 
-- `reason=ok`：网关成功转发，状态码来自应用；
-- `backend-not-ready`：用户休眠/未就绪，网关主动返回 503；
-- `upstream-error`：网关连不上用户 Pod，返回 502；
-- `client-closed`：客户端先断开，记为 499；
-- `owner-mismatch`：身份与 Workspace 归属不一致，返回 403（仅强制模式）；
-- `route-not-found` / `host-not-workspace` / `host-ambiguous`：找不到路由，返回 404。
-
-### 1.2 `Ready` 与 `NotReady` 路由
-
-网关为每个 Workspace 保留一条路由：
-
-- `ready="ready"`：至少有一个可用后端，能转发；
-- `ready="not_ready"`：休眠、停止或后端未就绪，访问会得到 503。
-
-因此：
-
-- `Ready` 数量 ≈ 当前在线智能体数；
-- `NotReady` 数量 ≈ 休眠/停止智能体数；
-- 3.7K 的 `NotReady` 在 3.7K 用户的测试环境里是正常的。
-
-### 1.3 `cluster` 与 `pod`
-
-看板顶部的 `new` / `old` 是集群标签，不是“新老版本”。建议后续改成实际集群名（如 `prod1` / `prod2`），避免误读。
+1. **`reason=ok` 代表网关已成功转发**：此时看到的 `4xx`/`5xx`（如 `403(ok)`）是**用户 Pod 里的应用自己返回的**；只有其他 `reason`（如 `backend-not-ready`、`upstream-error`、`owner-mismatch`）才是网关拦截或转发失败。
+2. **低流量下别看 5xx 百分比**：总 QPS 很低时，几个休眠用户的 `503` 就能把错误率拉到 80%~100%。始终优先看**每秒错误数**和 **`reason`**。
+3. **`NotReady` 路由 = 休眠/停止的智能体，不是故障**：网关为每个 Workspace 保留一条路由，休眠态没有 Pod 即记为 `NotReady`（例如 3.7K 存量环境里 `NotReady` 约 3.7K 完全正常）。
+4. **顶部 `cluster` 标签（`new` / `old`）代表集群，不是软件版本**：建议后续改为实际集群名（如 `prod1` / `prod2`）减少误解。
+5. **全集群口径 vs 门户单命名空间口径**：Operator 顶部「工作空间总数 / Running 数」统计的是**全集群**，而门户默认只看 `bocomwork` 命名空间。核对门户数字请看「按命名空间实例分布」并筛选 `$namespace=bocomwork`。
 
 ---
 
-## 2. 三分钟排障顺序
+## 2. Gateway 看板模块详解（数据面）
+
+> 对应文件：`deploy/grafana/dashboards/workspace-gateway.json`（看板名：`Workspace Gateway - 统一入口网关与实例分布`）  
+> **顶部变量**：`$cluster`（集群，支持单选/多选/All）、`$pod`（按网关单个 Pod 实例筛选，便于对比 4 个副本差异）。
+
+### 2.1 总览与实例健康
+
+**本模块回答**：网关整体还活着吗？4 个副本是否全部就绪？当前承载了多少流量、连接和路由？
+
+| 面板名称 | 看什么 | 正常水位 | 异常怎么查 |
+| :--- | :--- | :--- | :--- |
+| **就绪网关副本数** | `workspace_gateway_cache_synced == 1` 的副本数 | 等于期望副本数（当前 `4`；`<4` 橙、`<2` 红） | 少了先查网关 Pod 状态、`/readyz` 和 Informer 同步日志 |
+| **总请求 QPS** | 所选集群/副本的实时入站总 QPS | 随业务自然波动 | 突然归零查外层 Nginx、ingress-nginx 或泛域名 Ingress |
+| **5xx 错误率** | 5xx 请求占总请求比例 | 低流量下可能很高 | 不要单凭百分比报障，立刻看 [§2.3](#23-流量状态码路由延迟与错误归因) 的错误速率与 `reason` |
+| **当前总活跃连接** | 进行中的 HTTP 请求 + WebSocket/SSE 长连接总数 | 随在线用户数变化 | 异常冲高不回落时查异常长连接或单用户连接打满 |
+| **路由条目 (Ready / NotReady)** | 可转发（在线）与不可转发（休眠/停止）的路由数 | `Ready` ≈ 在线数，`NotReady` ≈ 休眠/停止数 | `Ready` 骤降查后端 Pod / EndpointSlice 或缓存同步 |
+| **歧义主机名** | 同名 Workspace 同时存在于多个非默认命名空间的数量 | 恒为 `0` | `> 0` 必须立即处理（该 Host 将返回 404） |
+| **各网关实例状态总览（按 Pod 对比）** | 单表横向对比每个 Pod 的 `up`、`Cache Synced`、QPS、活跃连接、Ready/NotReady 路由数、RSS | 所有行 `up=1`、`Cache Synced=Ready`，各项指标接近 | 哪一行掉队就用顶部 `$pod` 锁定该副本深查 |
+
+### 2.2 各实例负载均衡对比（按 Pod 拆分）
+
+**本模块回答**：ingress-nginx 是否把请求和长连接均匀分给了 4 个网关副本？有没有某个“瘸腿”副本缓存落后或失联？
+
+| 面板名称 | 看什么 | 正常水位 | 异常怎么查 |
+| :--- | :--- | :--- | :--- |
+| **各实例请求 QPS（负载均衡检查）** | 每个网关 Pod 承担的每秒请求数 | 4 条曲线大致接近 | 长期严重倾斜查 Service Endpoints、keep-alive 连接复用 |
+| **各实例活跃连接数（含 WebSocket 长连接）** | 每个网关 Pod 当前持有的活跃连接数 | 随长连接建立分布 | 单副本明显偏高常见于刚滚动升级后长连接未重分布 |
+| **各实例路由表条目数（一致性检查）** | 每个网关 Pod 内存中的 Ready / NotReady 条目数 | 同集群 4 副本重合（差 1~2 条属 15 秒内瞬态收敛） | 某副本持续偏低或停滞：查该 Pod 的 APIServer Watch 连接 |
+| **各实例缓存就绪 (cache_synced) 与抓取探活 (up)** | 路由表是否完成首次同步、Prometheus 能否抓到 `:9090` | 全部恒为 `1` | 出现 `0` 时按 [§4 第 2 步](#第-2-步确认网关自身健康) 优先排障网关本身，先不查业务 |
+
+### 2.3 流量状态码、路由延迟与错误归因
+
+**本模块回答**：用户遇到的报错到底是谁产生的？网关查找路由快不快？有没有真正的后端建连失败或越权？
+
+| 面板名称 | 看什么 | 正常水位 | 异常怎么查 |
+| :--- | :--- | :--- | :--- |
+| **请求 QPS（按状态码与原因拆分）** | 按 `(code, reason)` 拆分的完整流量结构 | 以 `200(ok)` 为主 | 结合下方 `reason` 对照表定位错误来源 |
+| **异常请求 QPS（4xx / 5xx 按 Pod 与原因）** | 仅筛选非 2xx/3xx 请求，定位到具体 Pod 和原因 | 少量 `503(backend-not-ready)`、`499` 正常 | `502(upstream-error)` 或 `503(ws-conn-limit)` 持续上升立即排查 |
+| **路由表查找延迟 P50 / P95 / P99（按 Pod）** | 内存无锁路由表查找耗时 | `< 1ms`（通常几十微秒） | 涨到毫秒级以上查路由表规模异常或 CPU 节流 |
+| **上游拨号失败 / 限流拒绝 / Owner 不匹配（按 Pod）** | `upstream_dial_errors`、`conn_limit_rejected`、`owner_mismatch` 三类真实异常速率 | 长期为 `0` | 任一项持续 `> 0` 都需介入（见下表） |
+
+#### `code + reason` 速查与归因表
+
+| 面板现象 | 产生方 | 真实含义 | 处理动作 |
+| :--- | :---: | :--- | :--- |
+| `200 / 3xx (ok)` | 应用 | 正常转发并返回 | 正常 |
+| `403 (ok)` / `500 (ok)` | **应用** | 网关转发成功，应用自身拒绝（登录态/权限）或报错 | 查租户 Pod 应用日志与 Cookie，**不是网关故障** |
+| `499 (client-closed)` | 客户端 | 网关写完响应前客户端主动断开（关页/刷新/切网） | 一般忽略；仅大面积激增时排查慢接口 |
+| `503 (backend-not-ready)` | 网关 | Workspace 休眠/停止/启动中，无 Ready 后端（带 `Retry-After: 3`） | 正常，唤醒后自动恢复；若持续不恢复查后端（[§7.2](#72-查具体用户后端链路)） |
+| `503 (ws-conn-limit)` | 网关 | 单 Workspace 并发连接数超过上限（默认 200/副本） | 查该用户是否存在异常重连风暴或连接泄漏 |
+| `502 (upstream-error)` | 网关 | 连不上目标 PodIP（重试后仍失败） | **重点排查**：查 Pod 存活、EndpointSlice、节点网络、NetworkPolicy、容器端口 |
+| `403 (owner-mismatch)` | 网关 | 请求 Cookie/Header 身份与 Workspace 归属不匹配（仅 `--enforce-owner-cookie=true` 返回 403，观察模式仅打点） | 切强制模式前必须持续为 `0`；出现时查外层 Nginx Header 注入或串号风险 |
+| `404 (route-not-found)` | 网关 | 路由表中无此 Workspace（已删除或名字拼错） | 核对 Workspace CR 是否存在 |
+| `404 (host-not-workspace)` | 网关 | Host 格式不符合 `<wsName>.<domain>`（如多级子域落入泛域名） | 查访问域名及精确 Ingress 规则 |
+| `404 (host-ambiguous)` | 网关 | 同名 Workspace 同时存在于多个非默认命名空间 | **必须处理**：清理冲突的同名 Workspace |
+
+### 2.4 路由表重建与控制面同步
+
+**本模块回答**：路由表是不是在异常抖动？存量路由总数有没有突然掉水？
+
+| 面板名称 | 看什么 | 正常水位 | 异常怎么查 |
+| :--- | :--- | :--- | :--- |
+| **路由表重建速率（按 Pod）** | 每秒发布新 `RouteTable` 快照的次数（50ms 防抖合批） | 唤醒/休眠时偶发尖峰，平时接近 0 | 长期持续高位说明 Pod/EndpointSlice 频繁震荡（如 CrashLoop） |
+| **各实例歧义主机名与路由总量** | 路由总条目数 + 歧义主机名数量 | 歧义为 `0`，总量平稳 | 总量骤降查是否有批量删除或 Informer 断链 |
+
+### 2.5 各实例进程资源与 Go 运行时（2Gi / 1600MiB / 2 Core 上限）
+
+**本模块回答**：网关进程自身有没有内存泄漏、句柄泄漏、CPU 瓶颈或 GC 抖动？
+
+> 容器资源规格：`requests 500m / 512Mi`，`limits 2 Core / 2Gi`，`GOMEMLIMIT=1600MiB`。
+
+| 面板名称 | 看什么 | 正常水位 | 异常怎么查 |
+| :--- | :--- | :--- | :--- |
+| **各实例内存水位（RSS vs Go Heap）** | 进程实际物理内存（RSS）与 Go 堆内存 | 低负载数十 MiB、5 万存量预计 300~500 MiB 且平稳 | 持续爬升逼近 `1.6GiB`（预警）/ `1.85GiB`（紧急）时排查连接或缓存泄漏 |
+| **各实例 CPU 使用率（核）** | 每秒消耗的 CPU 核数 | 低流量接近 `0` | 长期贴近 `2 Core` 考虑扩容副本数 |
+| **各实例 Goroutines 数量** | 活跃协程数（每条长连接约对应 2~3 个协程） | 几十到几百（随长连接数线性波动） | 连接回落后协程只涨不降：查协程泄漏 |
+| **各实例打开文件描述符 (Open FDs) 与 GC 最大停顿** | 打开的 Socket/文件数 + 单次 GC 最长 STW 停顿 | FDs 随连接数波动能回落（上限 ≥ 65536）；GC 亚毫秒到几毫秒 | FDs 只涨不降查连接未关闭；GC 常 > 100ms 查内存压力或 CPU 节流 |
+
+---
+
+## 3. Operator 看板模块详解（控制面）
+
+> 对应文件：`deploy/grafana/dashboards/workspace-operator.json`（看板名：`Workspace Operator - 规模与调谐水位`）  
+> **顶部变量**：`$cluster`（集群，支持单选/多选/All）、`$namespace`（命名空间，用于「按命名空间实例分布」对齐门户视图）。
+
+### 3.1 工作空间规模
+
+**本模块回答**：集群里一共有多少智能体？现在有多少在线？高峰跑到过多少？启动快不快、有没有卡死？迁移到哪一步了？
+
+| 面板名称 | 看什么 | 正常水位 | 异常怎么查 |
+| :--- | :--- | :--- | :--- |
+| **工作空间总数** | 全集群所有 Phase 的 Workspace 总数 | 平稳增长 | 突降查批量删除或缓存同步异常 |
+| **Running 实例数** | 全集群当前处于 `Running` 的实例数 | 随业务时段波动（预警线 `> 4500`） | 逼近容量红线时评估扩容或缩短 `idleTimeout` |
+| **Running 峰值（同时运行数）** | Manager **进程内**观测到的真实同时运行高水位 | 用于复盘业务高峰 | 重启/主备切换后归零属正常；跨重启峰值看折线图图例 `Max` 列 |
+| **峰值出现时间** | 上述进程内峰值**首次出现**的时间 | 可能早于 Prometheus 接入抓取时间（正常） | 同上，重启后重新起算 |
+| **Running 工作空间数量随时间变化** | 在线实例随时间的趋势折线 | 早高峰爬坡、晚间回落 | 图例 `Max` 列即所选窗口的采样峰值（跨重启有效） |
+| **各 Phase 在线实例水位** | `Pending`/`Starting`/`Running`/`Sleeping`/`Stopped` 分布 | `Sleeping`/`Stopped` 占大多数属正常 | `Starting` 长期堆积查调度、镜像拉取或存储挂载 |
+| **按命名空间实例分布（对齐门户视图）** | 按 `$namespace` + `phase` 拆分 | 选 `bocomwork` 后应与门户总数一致 | 用于消除“看板全集群 vs 门户单命名空间”口径差异 |
+| **工作空间启动耗时 P50 / P95 / P99** | `Pending`/`Starting` → `Running` 端到端耗时 | 保持平稳 | P99 持续抬升查节点调度、镜像拉取、OSS/ossfs 冷启动 |
+| **卡死 Starting 实例数 (2m / 5m)** | 停留在 `Pending`/`Starting` 超过 2 分钟 / 5 分钟的实例数 | 恒为 `0` | `> 0` 立即排查对应 Pod Events、PVC 挂载与启动探针 |
+| **非 Root 迁移进度 (RunAsUser)** | `root` / `nonroot` / `unknown` 分布（15m 同步） | 按迁移计划推进 | 迁移验收使用 |
+| **统一网关迁移进度 (Ingress 模式)** | `unified_gateway` vs `legacy` 分布（15m 同步） | 切流期间 `unified_gateway` 逐步升高 | 核对新用户是否走统一网关、存量清理进度 |
+
+### 3.2 调谐引擎
+
+**本模块回答**：Operator 处理得过来吗？队列有没有积压？慢在哪个阶段？快路径（休眠短路 / spec-hash）有没有生效？
+
+| 面板名称 | 看什么 | 正常水位 | 异常怎么查 |
+| :--- | :--- | :--- | :--- |
+| **调谐吞吐量** | 每秒完成的 Reconcile 次数 | 随事件量变化 | 事件多但吞吐骤降查队列积压或下游阻塞 |
+| **调谐错误 (5m)** | 最近 5 分钟调谐失败总数 | 接近 `0` | 持续 `> 0` 结合下方「分阶段错误率」定位失败步骤 |
+| **调谐耗时 P50 / P95 / P99** | 单次调谐端到端耗时（不含排队等待） | 通常毫秒级 | P99 持续 `> 1s` 关注、`> 5s` 告警 |
+| **工作队列排队延迟 P50 / P95 / P99** | 事件进入队列到被 Worker 取走的等待时长 | 亚秒级 | P95 持续 `> 2s` 说明 Worker 不足或下游拖慢 |
+| **队列深度与入队速率** | 当前待处理队列长度与每秒新增事件数 | 深度在 `0` 附近抖动 | 深度**持续爬升不回落**才是真实积压 |
+| **调谐速率与错误率** | 成功消化速率 vs 失败速率趋势 | 错误率贴近 `0` | 错误率涨但吞吐不降 = 重试兜底；两者同时恶化 = 下游故障 |
+| **最长调谐执行与 Worker 并发** | 此刻正在执行的最长单次耗时（左轴秒）+ 活跃 Worker 数（右轴个） | 活跃 Worker 低于并发上限（默认 `30`） | 最长执行持续超过 P99 不回落 = 有调谐卡死；Worker ≥ 90% 上限需扩容 |
+| **按执行路径调谐耗时 P95** | 按 `idle_short_circuit` / `steady` / `full` / `delete` 拆分 | 短路路径极快，慢路径集中在 `full` | 防止海量休眠短路稀释真实慢路径耗时 |
+| **子阶段调谐耗时 P95** | 按 `pvc` / `deployment` / `service` / `ingress` / `netpol` / `status` 拆分 | 各阶段平稳 | 哪条线突然冲高，瓶颈就在哪一类 K8s 资源（例如 `ingress` 冲高多为 webhook 慢） |
+| **分阶段错误率 & Panic / 超时** | 按阶段归因的错误速率 + Panic 次数 + 单次超 2m 超时次数 | 全部为 `0` | **出现 Panic 或超时必须立即介入排查日志** |
+| **快路径命中与跳过速率** | `idle_short_circuit`、`spec_hash_hit/miss`、`unified_gateway_skip`、`legacy_ingress` | 符合当前开关与稳态预期 | `spec_hash_hit` 或休眠短路命中率骤降时查缓存/注解漂移 |
+| **Egress 广播入队与代理校验失败** | 共享 Egress ConfigMap/NetPol 广播入队速率 + 代理就绪校验失败速率 | 校验失败为 `0` | 校验持续失败查 `workspace-egress` 代理与 ConfigMap 状态 |
+
+> **容量评估口诀（Little's Law）**：`所需 Worker ≈ 吞吐(次/秒) × 平均耗时(秒)`。当「队列深度」与「排队延迟 P95」同时上涨、且错误率未恶化时，可调大 `--max-concurrent-reconciles`（默认 30）并核对 APIServer QPS 余量；若错误率也在涨，先修下游故障，加并发无用。  
+> **PromQL 避坑**：`workqueue_*` 系列指标**只有 `name="workspace"` 标签，没有 `controller` 标签**；写成 `controller="workspace"` 会静默返回空（No data）。
+
+### 3.3 APIServer 交互与限流
+
+**本模块回答**：Operator 调 K8s APIServer 顺畅吗？有没有被服务端 429 限流，或者撞到客户端本地 `--kube-api-qps` 上限？
+
+| 面板名称 | 看什么 | 正常水位 | 异常怎么查 |
+| :--- | :--- | :--- | :--- |
+| **APIServer 请求 QPS（按状态码）** | Operator 发出请求的速率与 HTTP 状态码分布 | 以 `2xx` 为主、平稳 | `429`/`5xx` 速率 `> 0.5/s` 查 APIServer 压力或异常广播风暴 |
+| **APIServer 请求延迟与客户端限流等待** | 请求往返延迟 + 本地客户端令牌桶等待耗时 | 保持低位 | 限流等待 P95 `> 0.5s` 说明撞到 `--kube-api-qps`（默认 300/burst 600） |
+
+### 3.4 进程资源与高可用（4Gi / 3200MiB 上限）
+
+**本模块回答**：Operator 会不会 OOM？主备 Leader 选举、Informer 缓存和备副本指标代理都健康吗？
+
+> 容器资源规格：`limits 4Gi`，`GOMEMLIMIT=3200MiB`，2 副本主备（Leader 选举 + Standby 透明代理 `/metrics`）。
+
+| 面板名称 | 看什么 | 正常水位 | 异常怎么查 |
+| :--- | :--- | :--- | :--- |
+| **进程内存水位 (RSS / Go Heap)** | Operator 物理内存与 Go 堆使用量 | 5 万级收敛在 ~3.1GiB 以下 | `> 3.40GiB` 关注、`> 3.70GiB` 紧急防 OOM |
+| **CPU / GC 停顿与 Goroutines / FDs** | 运行时 CPU、GC、协程与文件描述符 | 平稳、可回落 | Goroutines `> 2000` 持续 10m 或 FDs 只涨不降查泄漏 |
+| **Leader 选举状态与 Informer 缓存就绪** | `leader_election_master_status`（1=主/0=备）与 `workspace_cache_synced` | 恰有 1 个 Leader，缓存全为 `1` | 无 Leader 持续 1m 或频繁主备切换（15m > 2 次）立即查 APIServer/Lease |
+| **Standby 指标代理与 15m 全量同步滞后** | 备副本转发 `/metrics` 错误率 + 15 分钟周期指标同步距今时间 | 代理错误 `0`，同步滞后 `< 2100s` | 代理报错查 Pod 间网络；同步滞后超时查 Manager 卡死或 List 失败 |
+
+### 3.5 统一网关 workspace-gateway（默认折叠）
+
+**本模块回答**：在排查 Operator 控制面问题时，无需切页即可就地核对数据面网关核心状态（如需按 4 个 Pod 细查，切回 [§2 Gateway 看板](#2-gateway-看板模块详解数据面)）。
+
+| 面板名称 | 看什么 | 说明 |
+| :--- | :--- | :--- |
+| **网关请求 QPS（按状态码与原因）** | 按集群聚合的网关请求与错误原因 | 与 Gateway 看板 [§2.3](#23-流量状态码路由延迟与错误归因) 同源 |
+| **网关活跃连接与路由条目** | 当前总活跃连接数 + Ready/NotReady 路由数 | 联动对照 Operator 的 `Running 实例数` |
+| **网关缓存同步与异常速率** | `cache_synced` 最小值 + 拨号失败 / 限流拒绝 / Owner 不匹配速率 | 任一异常速率抬升立即切至 Gateway 看板定位具体副本 |
+
+---
+
+## 4. 三分钟排障动线
+
+遇到告警或用户报障时，按以下 6 步从外向内收敛，不要一上来乱翻日志：
+
+```mermaid
+flowchart TD
+    S1["第 1 步：定影响面<br/>全部 / 部分 / 单个用户"] --> S2["第 2 步：查网关自身健康（§2.1 / §2.2）<br/>4/4 副本、cache_synced=1、up=1、资源平稳"]
+    S2 -->|"网关异常"| FixGW["先修网关 / 入口，不查业务错误"]
+    S2 -->|"网关健康"| S3["第 3 步：按 code + reason 归因（§2.3 表）<br/>区分网关拒绝 vs 应用报错 vs 休眠 503"]
+    S3 -->|"502 / 503 异常"| S4["第 4 步：查用户后端链路（§7.2）<br/>Workspace Phase → Pod → EndpointSlice"]
+    S3 -->|"启动慢 / 长期未就绪"| S5["第 5 步：查控制面 Operator（§3.2 / §3.3）<br/>队列深度、子阶段耗时、APIServer 429"]
+    S4 --> S6["第 6 步：核查资源水位（§2.5 / §3.4）<br/>RSS / CPU / Goroutines / Open FDs"]
+    S5 --> S6
+```
 
 ### 第 1 步：确认影响面
 
-- 全部用户不可用 → 先看 ingress-nginx、泛域名 Ingress、网关就绪数、DNS/VIP；
-- 部分用户不可用 → 看 503 的 `reason` 和 Workspace 状态；
-- 单个用户不可用 → 直接查该 Workspace、Pod、EndpointSlice。
+- **全部用户不可用** → 优先查外层 Nginx、ingress-nginx、泛域名 Ingress、`workspace-gateway` 就绪副本数、DNS/VIP；
+- **部分用户不可用** → 看 Gateway 看板 [§2.3](#23-流量状态码路由延迟与错误归因) 的异常 `reason` 和对应 Workspace 状态；
+- **单个用户不可用** → 直接执行 [§7.2](#72-查具体用户后端链路) 查该用户的 Workspace、Pod 与 EndpointSlice。
 
 ### 第 2 步：确认网关自身健康
 
-按顺序看：
+在 Gateway 看板 [§2.1](#21-总览与实例健康) 与 [§2.2](#22-各实例负载均衡对比按-pod-拆分) 依次核对：
+1. **就绪网关副本数** == 期望副本数（当前 `4/4`）；
+2. **各实例缓存就绪 (cache_synced) 与抓取探活 (up)** 全部为 `1`；
+3. **各网关实例状态总览** 中每个 Pod 的 `Cache Synced` 为 `Ready` 且路由条目基本一致；
+4. [§2.5](#25-各实例进程资源与-go-运行时2gi--1600mib--2-core-上限) 的 RSS、CPU、Goroutines、Open FDs 平稳。
 
-1. `就绪网关副本数` 是否等于期望副本数（当前 4/4）；
-2. `各实例缓存就绪 (cache_synced) 与抓取探活 (up)` 是否全为 1；
-3. `各网关实例状态总览` 里每个 Pod 的 `Cache Synced` 是否为 Ready；
-4. RSS、CPU、Goroutines、Open FDs 是否平稳。
+> 任何一项不满足，先处理网关本身，不要继续往下排查业务错误。
 
-任何一项不满足，先处理网关本身，不要继续往下看业务错误。
+### 第 3 步：按 `code + reason` 归因
 
-### 第 3 步：按 reason 归因
-
-看「请求 QPS（按状态码与原因拆分）」或「异常请求 QPS」：
-
-| 现象 | 产生方 | 含义 | 处理 |
-|---|---|---|---|
-| `499 (client-closed)` | 客户端 | 客户端先断开，网关没写完响应 | 一般忽略 |
-| `502 (upstream-error)` | 网关 | 连不上用户 Pod，重试后仍失败 | 持续出现要查 |
-| `503 (backend-not-ready)` | 网关 | 用户休眠/未就绪 | 正常，唤醒后恢复 |
-| `503 (ws-conn-limit)` | 网关 | 单 Workspace 连接数超过 200 | 查异常长连接 |
-| `403 (owner-mismatch)` | 网关 | 身份与归属不一致 | 开强制前必须为 0 |
-| `403 (ok)` | 应用 | 应用自己拒绝（登录态/权限） | 查应用和 Cookie |
-| `404 (route-not-found)` | 网关 | 路由不存在（用户删除/名字错误） | 查 Workspace 是否存在 |
-| `404 (host-not-workspace)` | 网关 | 域名不是智能体域名 | 查 Host |
-| `404 (host-ambiguous)` | 网关 | 同名 Workspace 出现在多个命名空间 | 必须处理 |
+查看 Gateway 看板 [§2.3](#23-流量状态码路由延迟与错误归因) 的「请求 QPS（按状态码与原因拆分）」与「异常请求 QPS」，按该节对照表立即分清是**用户休眠 (`503 backend-not-ready`)**、**应用自身报错 (`* ok`)**、**客户端断开 (`499`)** 还是**真实链路故障 (`502 upstream-error`)**。
 
 ### 第 4 步：查后端
 
-```bash
-kubectl -n bocomwork get workspace <ws> -o jsonpath='{.status.phase}{"\n"}'
-kubectl -n bocomwork get pod -l workspace=<ws> -o wide
-kubectl -n bocomwork get endpointslice -l kubernetes.io/service-name=<ws>-svc \
-  -o jsonpath='{range .items[*]}{range .endpoints[*]}{.conditions.ready}{" "}{end}{end}'; echo
-```
-
-- `Sleeping/Stopped` 或没有 Pod：503 正常；
-- Pod Running 但没有 Ready Endpoint：等同步或查 Service/EndpointSlice；
-- 有 Endpoint 但网关 502：查节点网络、NetworkPolicy、租户 Pod 端口。
+按 [§7.2](#72-查具体用户后端链路) 的命令核查 Workspace、Pod 和 EndpointSlice：
+- `Sleeping` / `Stopped` 或无 Pod → `503` 属预期行为；
+- Pod `Running` 但无 Ready Endpoint → 检查 Pod ReadinessProbe 或 Service/EndpointSlice 标签；
+- 有 Ready Endpoint 但网关持续返回 `502` → 查跨节点网络连通性、NetworkPolicy（含网关 Pod 是否误带 Workspace 标签）、容器监听端口。
 
 ### 第 5 步：查控制面
 
-看 Operator 看板的：
+当用户反馈“创建/唤醒慢、一直卡 Starting”时，切到 Operator 看板检查：
+1. [§3.1](#31-工作空间规模)：`卡死 Starting 实例数`、`启动耗时 P99`；
+2. [§3.2](#32-调谐引擎)：`队列深度`是否持续爬升、`分阶段错误率 & Panic/超时`、`子阶段调谐耗时 P95`；
+3. [§3.3](#33-apiserver-交互与限流)：`APIServer 请求 QPS` 中的 429/5xx 与限流等待；
+4. [§3.4](#34-进程资源与高可用4gi--3200mib-上限)：`Leader 选举状态与 Informer 缓存就绪`。
 
-1. `队列深度与入队速率`：持续爬升才是积压；
-2. `调谐错误`、`分阶段错误率`；
-3. `调谐耗时 P50/P95/P99`、`按执行路径/子阶段 P95`；
-4. `Leader 选举状态`、`Informer 缓存就绪`；
-5. `APIServer 请求 QPS` 中的 429/5xx。
+### 第 6 步：查资源水位
 
-### 第 6 步：查资源
-
-- Operator RSS 是否接近 3.4GiB / 3.7GiB；
-- 网关 RSS 是否接近 1.6GiB / 1.85GiB；
-- Goroutines、Open FDs 是否只涨不降；
-- CPU 是否长期贴上限。
+核对是否触及资源天花板：
+- Operator RSS 是否接近 `3.4GiB`（预警）/ `3.7GiB`（紧急）；
+- 网关 RSS 是否接近 `1.6GiB`（预警）/ `1.85GiB`（紧急）；
+- Goroutines、Open FDs 是否只涨不降；CPU 是否长期贴上限。
 
 ---
 
-## 3. Gateway 看板逐项说明
+## 5. 常见误判速查
 
-### 3.1 总览与实例健康
-
-| 面板 | 含义 | 正常值 | 异常动作 |
-|---|---|---|---|
-| 就绪网关副本数 | `cache_synced` 为 1 的副本数 | 等于期望副本数（4） | 少了先查 Pod 和缓存 |
-| 总请求 QPS | 每秒请求数 | 随业务波动 | 突然归零查入口/DNS |
-| 5xx 错误率 | 5xx 请求占比 | 低流量下可能很高 | 改看每秒错误数和 reason |
-| 当前总活跃连接 | 进行中的请求 + 长连接 | 随在线用户变化 | 异常升高查长连接 |
-| 路由条目 | Ready / NotReady 工作空间数 | Ready≈在线数，NotReady≈休眠数 | 同集群副本应一致 |
-| 歧义主机名 | 同名 Workspace 跨命名空间 | 0 | 大于 0 必须处理 |
-
-### 3.2 各实例负载均衡对比
-
-| 面板 | 含义 | 正常值 | 异常动作 |
-|---|---|---|---|
-| 各实例请求 QPS | 每个副本分担的请求 | 4 个副本大致均衡 | 长期严重倾斜查 Service/连接复用 |
-| 各实例活跃连接数 | 每个副本的进行中请求和长连接 | 随流量变化 | 单副本持续偏高查长连接分配 |
-| 各实例路由表条目数 | 每个副本的 Ready/NotReady 数 | 同集群副本重合 | 某副本明显偏低查缓存同步 |
-| 各实例 cache_synced 与 up | 路由表是否就绪、监控是否抓得到 | 全部为 1 | 0 时按第 4 节处理 |
-
-### 3.3 流量、延迟与错误归因
-
-| 面板 | 含义 | 正常值 | 异常动作 |
-|---|---|---|---|
-| 请求 QPS（按状态码与原因） | 每种状态码+原因的速率 | 以 200(ok) 为主 | 看异常 reason 的占比 |
-| 异常请求 QPS（4xx/5xx） | 只筛错误请求，按 Pod 和原因 | 少量 4xx 正常 | 502 持续上升要查 |
-| 路由表查找延迟 P50/P95/P99 | 内存路由查找耗时 | <1ms，通常几十微秒 | 涨到毫秒级以上查路由表规模/锁竞争 |
-| 上游拨号失败/限流拒绝/Owner 不匹配 | 三类真实异常计数 | 长期为 0 | 任一持续上升都要处理 |
-
-### 3.4 路由表重建与控制面同步
-
-| 面板 | 含义 | 正常值 | 异常动作 |
-|---|---|---|---|
-| 路由表重建速率 | 每秒发布的路由表快照数 | 唤醒/休眠时偶发尖峰 | 长期高位说明控制面频繁抖动 |
-| 歧义主机名与路由总量 | 同名冲突数 + 路由总数 | 歧义 0，总数平稳 | 总数骤降查 Workspace 删除/缓存 |
-
-### 3.5 进程资源
-
-网关上限：**2Gi 内存 / 2 Core / GOMEMLIMIT 1600MiB**。
-
-| 面板 | 含义 | 正常值 | 异常动作 |
-|---|---|---|---|
-| 内存水位（RSS vs Heap） | 实际物理内存 vs 堆内存 | RSS 几十 MiB，平稳 | 持续爬升接近 1.6GiB 要查 |
-| CPU 使用率（核） | 每秒消耗的 CPU 核数 | 低流量下接近 0 | 长期接近 2 核考虑扩容 |
-| Goroutines | 活跃协程数 | 几十到几百 | 只涨不降查泄漏 |
-| Open FDs | 打开的文件/套接字数 | 随连接数波动、能回落 | 持续爬升查连接未释放 |
-| GC 最大停顿 | 单次内存回收最长停顿 | 亚毫秒到几毫秒 | 经常 >100ms 查内存/CPU |
+| 看到的现象 | 真实原因（真相） | 正确做法 |
+| :--- | :--- | :--- |
+| 5xx 错误率高达 80%~100% | 总 QPS 极低时，几次休眠访问的 `503` 就会拉满比例 | 看每秒绝对错误数和 `reason`（排除 `backend-not-ready`） |
+| 出现 `403 (ok)` | 后端应用自己返回的 403（登录态/权限），不是网关拦截 | 查应用日志与 Cookie；网关拦截会显示 `403 (owner-mismatch)` |
+| 出现 `499 (client-closed)` | 浏览器关页面、刷新或切网导致客户端先断开 | 零星出现忽略即可，非服务端故障 |
+| `NotReady` 路由高达 3.7K | 3.7K 个存量 Workspace 处于休眠/停止态，没有运行中的 Pod | 正常，只需关注 `Ready` 是否与在线数一致 |
+| 4 个网关副本 `Ready` 差 1~2 条 | 各副本 Watch 收到 EndpointSlice 事件的时间差 | 瞬态正常，通常 15 秒内收敛一致 |
+| 看板总数 > 门户页面总数 | 看板统计全集群，门户默认只看 `bocomwork` 命名空间 | 看 Operator「按命名空间实例分布」并选 `$namespace=bocomwork` |
+| `峰值出现时间` 早于监控接入时间 | 来自 Manager 进程内存高水位，记录进程启动以来的首次峰值 | 正常；进程重启后归零，跨重启历史峰值看折线图 `Max` 列 |
+| `cluster` 显示 `new` / `old` | 多集群标签（新/老集群），不是镜像版本号 | 按集群排查即可，不代表版本差异 |
+| 路由表重建速率出现尖峰 | 有用户批量唤醒或休眠触发了快照刷新 | 正常；仅长期居高不下时查 Pod 震荡 |
 
 ---
 
-## 4. Operator 看板逐项说明
-
-### 4.1 工作空间规模
-
-| 面板 | 含义 | 正常值 | 异常动作 |
-|---|---|---|---|
-| 工作空间总数 | 所有 Phase 之和 | 与门户口径一致 | 突降查删除/缓存 |
-| Running 实例数 | 当前运行中的智能体 | 随业务波动 | 与容量水位对照 |
-| Running 峰值 / 峰值时间 | 进程内观测到的真实峰值 | 用于复盘高峰 | 重启后归零属正常 |
-| 各 Phase 在线实例水位 | Pending/Starting/Running/Sleeping/Stopped | 休眠占大多数正常 | Starting 长期高查启动问题 |
-| 按命名空间实例分布 | 分命名空间的规模 | 与门户一致 | 用于对齐单命名空间口径 |
-| 启动耗时 P50/P95/P99 | Pending/Starting → Running 的耗时 | 稳定 | P99 持续上升查调度/镜像/存储 |
-| 卡死 Starting 实例数 | 超过 2m/5m 仍在 Starting | 0 | 大于 0 逐个人工介入 |
-| 非 Root 迁移进度 | RunAsUser 分布 | 按迁移计划 | 用于验收 |
-| 统一网关迁移进度 | unified_gateway vs legacy | 迁移期逐步变化 | 用于判断切流进度 |
-
-### 4.2 调谐引擎
-
-| 面板 | 含义 | 正常值 | 异常动作 |
-|---|---|---|---|
-| 调谐吞吐量 | 每秒完成的调谐数 | 随事件变化 | 骤降查队列/错误 |
-| 调谐错误（5m） | 按阶段归因的错误数 | 接近 0 | 持续 >0 查对应阶段 |
-| 调谐耗时 P50/P95/P99 | 单次调谐端到端耗时 | 通常毫秒级 | P99 >1s 关注，>5s 告警 |
-| 队列排队延迟 P50/P95/P99 | 进入队列到被取走的等待 | 低 | 持续 >2s 说明 worker 不足 |
-| 队列深度与入队速率 | 积压量与新增速度 | 0 附近抖动 | 持续爬升才是积压 |
-| 调谐速率与错误率 | 成功/失败趋势 | 失败接近 0 | 与错误面板对照 |
-| 最长调谐执行与 Worker 并发 | 最长执行时间、活跃 worker | 低于并发上限 | 接近上限考虑扩容 |
-| 按执行路径调谐耗时 P95 | idle_short_circuit / steady / full | 慢路径才高 | 用于定位慢在哪种路径 |
-| 子阶段调谐耗时 P95 | pvc/deployment/service/ingress/netpol/status | 单阶段突出即瓶颈 | 针对该阶段排查 |
-| 分阶段错误率 & Panic/超时 | 错误发生阶段 | 0 | Panic/超时必须处理 |
-| 快路径命中与跳过速率 | 休眠短路、spec hash 命中等 | 符合预期 | 命中率骤降查缓存 |
-| Egress 广播入队与代理校验失败 | 出站策略广播与代理校验 | 失败接近 0 | 持续失败查出站组件 |
-
-### 4.3 API 交互与限流
-
-| 面板 | 含义 | 正常值 | 异常动作 |
-|---|---|---|---|
-| APIServer 请求 QPS（按状态码） | Operator 调 K8s 接口的速率 | 平稳 | 429/5xx 上升查限流/接口压力 |
-| APIServer 请求延迟与限流等待 | 调接口耗时、客户端限流等待 | 低 | p95 >0.5s 考虑调 QPS |
-
-### 4.4 资源与高可用
-
-Operator 上限：**4Gi 内存 / GOMEMLIMIT 3200MiB**。
-
-| 面板 | 含义 | 正常值 | 异常动作 |
-|---|---|---|---|
-| 进程内存水位（RSS/Heap） | 实际内存与堆 | 3.1GiB 附近收敛 | >3.4GiB 关注，>3.7GiB 紧急 |
-| CPU/GC/Goroutines/FDs | 运行时资源 | 平稳 | 只涨不降查泄漏 |
-| Leader 选举状态与缓存就绪 | 主备状态、Informer 是否同步 | 1 个 Leader，缓存 1 | 无 Leader/缓存 0 立即处理 |
-| Standby 指标代理与 15m 同步滞后 | 备副本指标代理、全量同步 | 正常 | 代理报错/同步过期查备副本 |
-
-> 特别注意：`workqueue_*` 系列只有 `name="workspace"` 标签，**没有 controller 标签**；写成 `controller="workspace"` 会静默返回空。
-
----
-
-## 5. 关键指标字典
-
-### 5.1 Gateway
-
-| 指标 | 类型/标签 | 含义 |
-|---|---|---|
-| `workspace_gateway_requests_total` | Counter，`code`、`reason` | 网关处理的请求数，按状态码和决策原因拆分 |
-| `workspace_gateway_active_connections` | Gauge | 进行中的请求与长连接数 |
-| `workspace_gateway_route_entries` | Gauge，`ready` | 路由条目数（ready/not_ready） |
-| `workspace_gateway_cache_synced` | Gauge | 首次路由表同步是否完成（1/0） |
-| `workspace_gateway_route_lookup_seconds` | Histogram | 内存路由查找耗时 |
-| `workspace_gateway_route_table_rebuilds_total` | Counter | 路由表快照发布次数 |
-| `workspace_gateway_upstream_dial_errors_total` | Counter | 重试后仍连不上后端的次数 |
-| `workspace_gateway_conn_limit_rejected_total` | Counter | 单 Workspace 连接数超限拒绝次数 |
-| `workspace_gateway_owner_mismatch_total` | Counter | 身份与归属不一致次数（观察模式也累计） |
-| `workspace_gateway_ambiguous_host_names` | Gauge | 同名 Workspace 跨命名空间冲突数 |
-| `process_resident_memory_bytes` | Gauge | 进程实际物理内存 |
-| `go_memstats_heap_inuse_bytes` | Gauge | 堆内存使用量 |
-| `go_goroutines` | Gauge | 当前协程数 |
-| `process_open_fds` | Gauge | 打开的文件/套接字数 |
-| `go_gc_duration_seconds{quantile="1"}` | Gauge | 单次 GC 最大停顿 |
-| `up{job="workspace-gateway"}` | Gauge，Prometheus 生成 | 监控是否成功抓取该 Pod（1/0） |
-
-### 5.2 Operator
-
-| 指标 | 类型/标签 | 含义 |
-|---|---|---|
-| `workspace_total_instances` | Gauge | 工作空间总数 |
-| `workspace_running_instances` | Gauge | 当前 Running 数 |
-| `workspace_running_peak_instances` | Gauge | 进程内观测到的 Running 峰值（重启归零） |
-| `workspace_running_peak_timestamp_seconds` | Gauge | 峰值首次出现时间（秒） |
-| `workspace_active_instances` | Gauge，`phase` | 按 Phase 统计的实例数 |
-| `workspace_instances_by_namespace` | Gauge，`namespace`、`phase` | 按命名空间和 Phase 统计 |
-| `workspace_startup_duration_seconds` | Histogram | 启动端到端耗时 |
-| `workspace_stuck_starting_instances` | Gauge，`threshold` | 卡在 Starting 超过 2m/5m 的实例数 |
-| `workspace_reconcile_duration_seconds` | Histogram | 单次调谐端到端耗时 |
-| `workspace_reconcile_by_path_duration_seconds` | Histogram，`path` | 按执行路径拆分的调谐耗时 |
-| `workspace_reconcile_stage_duration_seconds` | Histogram，`stage` | 按子阶段拆分的耗时 |
-| `workspace_reconcile_fastpath_total` | Counter，`kind` | 快路径命中/跳过次数 |
-| `workspace_cache_synced` | Gauge | Informer 首次同步是否完成 |
-| `workspace_ingress_mode_instances` | Gauge，`mode` | 统一网关 / 旧 Ingress 的实例分布 |
-| `workspace_runasuser_instances` | Gauge，`mode` | 非 Root 迁移分布 |
-| `controller_runtime_reconcile_errors_total` | Counter，`controller="workspace"` | 调谐错误数 |
-| `workqueue_depth` | Gauge，`name="workspace"` | 队列深度 |
-| `workqueue_queue_duration_seconds` | Histogram，`name="workspace"` | 排队延迟 |
-| `rest_client_requests_total` | Counter，`code` | Operator 调 K8s 接口的状态码 |
-| `leader_election_master_status` | Gauge，`name` | 1=Leader，0=Standby |
-| `workspace_metrics_sync_last_success_timestamp_seconds` | Gauge | 15 分钟全量指标同步最近成功时间 |
-
----
-
-## 6. 告警线
+## 6. 告警线参考
 
 ### 6.1 已内置的 Operator 告警
 
-| 告警 | 阈值 | 级别 | 说明 |
-|---|---|---|---|
-| TargetDown | `up == 0` 持续 2m | critical | 监控抓不到 Operator |
-| NoLeader | Leader 状态为 0 持续 1m | critical | 没有主副本 |
-| FrequentLeaderFailover | 15m 内切换 >2 次 | warning | 主备频繁切换 |
-| CacheNotSynced | `workspace_cache_synced == 0` 持续 5m | warning | 缓存未就绪 |
-| MetricsProxyErrors | 备副本指标代理错误率 >0 持续 3m | warning | 备副本指标代理异常 |
-| HighMemoryUsage | RSS > 3.40GiB 持续 5m | warning | 接近 4Gi 上限 |
-| CriticalMemoryUsage | RSS > 3.70GiB 持续 3m | critical | 接近 OOM |
-| HighGoroutines | 协程 >2000 持续 10m | warning | 可能泄漏 |
-| ReconcilePanic | 5m 内出现 Panic | critical | 立即处理 |
-| ReconcileTimeouts | 5m 内出现超时 | warning | 单次调谐超过 2m |
-| ReconcileErrorRate | 错误率 >0.1/s 持续 5m | warning | 调谐持续失败 |
-| QueueLatencyHigh | 排队 P95 >2s 持续 5m | warning | worker 不足或慢阶段 |
-| WorkerPoolSaturated | 活跃 worker ≥90% 上限持续 5m | warning | 并发接近打满 |
-| APIServerErrors | 429/5xx >0.5/s 持续 3m | warning | 接口限流或异常 |
-| RateLimiterThrottled | 客户端限流等待 P95 >0.5s 持续 5m | warning | 本地 QPS 限流 |
-| EgressProxyCheckFailing | 校验失败 >0.1/s 持续 3m | warning | 出站代理异常 |
-| StuckStarting | 超过 5m 仍 Starting 的实例 >0 | warning | 启动卡死 |
-| RunningCapacityHigh | Running >4500 持续 5m | warning | 接近容量水位 |
-| RunningRatioHigh | Running 占比 >90% 持续 15m | warning | 在线比例过高 |
-| MetricsSyncStale | 距上次全量同步 >2100s 持续 5m | warning | 指标同步滞后 |
+对应规则文件：[alert-rules.yaml](../../deploy/prometheus/alert-rules.yaml)（均已按 `by (cluster)` 分组）。
+
+| 告警名 | 触发条件 | 级别 | 关注点 |
+| :--- | :--- | :---: | :--- |
+| `TargetDown` | `up == 0` 持续 2m | critical | Prometheus 抓不到 Operator |
+| `NoLeader` | Leader 状态为 0 持续 1m | critical | 集群无主副本 |
+| `FrequentLeaderFailover` | 15m 内主备切换 > 2 次 | warning | APIServer/Lease 抖动或进程异常 |
+| `CacheNotSynced` | `workspace_cache_synced == 0` 持续 5m | warning | Informer 缓存未就绪 |
+| `MetricsProxyErrors` | 备副本指标代理错误率 > 0 持续 3m | warning | Standby → Leader 代理异常 |
+| `HighMemoryUsage` | RSS > `3.40GiB` 持续 5m | warning | 接近 4Gi 上限 |
+| `CriticalMemoryUsage` | RSS > `3.70GiB` 持续 3m | critical | 逼近 OOM |
+| `HighGoroutines` | 协程 > `2000` 持续 10m | warning | 疑似协程泄漏 |
+| `ReconcilePanic` | 5m 内出现 Panic | critical | 立即查日志修复 |
+| `ReconcileTimeouts` | 5m 内出现超时 | warning | 单次调谐超过 `--reconcile-timeout`（2m） |
+| `ReconcileErrorRate` | 错误率 > `0.1/s` 持续 5m | warning | 调谐持续失败 |
+| `QueueLatencyHigh` | 排队 P95 > `2s` 持续 5m | warning | Worker 不足或下游变慢 |
+| `WorkerPoolSaturated` | 活跃 Worker ≥ 90% 上限持续 5m | warning | 并发接近打满 |
+| `APIServerErrors` | 429/5xx > `0.5/s` 持续 3m | warning | K8s 接口限流或异常 |
+| `RateLimiterThrottled` | 客户端限流等待 P95 > `0.5s` 持续 5m | warning | 触发本地 `--kube-api-qps` 限流 |
+| `EgressProxyCheckFailing` | 代理校验失败 > `0.1/s` 持续 3m | warning | 出站代理异常 |
+| `StuckStarting` | 超过 5m 仍 Starting 的实例 > 0 | warning | 实例启动卡死 |
+| `RunningCapacityHigh` | Running > `4500` 持续 5m | warning | 接近集群在线容量水位 |
+| `RunningRatioHigh` | Running 占比 > `90%` 持续 15m | warning | 在线比例过高、缺乏余量 |
+| `MetricsSyncStale` | 距上次 15m 全量同步 > `2100s` 持续 5m | warning | 周期指标同步滞后 |
 
 ### 6.2 Gateway 建议告警线
 
-> 说明：当前仓库的告警规则只覆盖 Operator，Gateway 指标已经齐全但尚未内置告警。建议按下面阈值补充。
+> 说明：当前 `alert-rules.yaml` 仅内置了 Operator 规则，Gateway 指标已完整暴露，建议按以下阈值补充告警规则。
 
-| 场景 | 建议阈值 | 级别 |
-|---|---|---|
+| 场景 | 建议表达式 / 阈值 | 级别 |
+| :--- | :--- | :---: |
 | 网关实例抓取失败 | `up{job="workspace-gateway"} == 0` 持续 2m | critical |
 | 路由表未就绪 | `workspace_gateway_cache_synced == 0` 持续 5m | warning |
 | 真实 5xx（排除休眠） | `rate(workspace_gateway_requests_total{code=~"5..",reason!="backend-not-ready"}[5m]) > 0.1` 持续 5m | warning |
@@ -313,30 +318,15 @@ Operator 上限：**4Gi 内存 / GOMEMLIMIT 3200MiB**。
 | 单用户连接超限 | `rate(workspace_gateway_conn_limit_rejected_total[5m]) > 0` 持续 5m | warning |
 | 身份不一致 | `increase(workspace_gateway_owner_mismatch_total[10m]) > 0` | warning |
 | 歧义主机名 | `workspace_gateway_ambiguous_host_names > 0` 持续 5m | warning |
-| 内存接近上限 | RSS >1.6GiB 持续 5m | warning |
-| 内存紧急 | RSS >1.85GiB 持续 3m | critical |
+| 内存接近上限 | RSS > `1.6GiB` 持续 5m | warning |
+| 内存紧急 | RSS > `1.85GiB` 持续 3m | critical |
 | 协程异常 | `go_goroutines > 2000` 持续 10m | warning |
 
 ---
 
-## 7. 常见误判
+## 7. 排障常用命令与 PromQL
 
-| 现象 | 真相 |
-|---|---|
-| 5xx 错误率 80%～100% | 总 QPS 很低时，几个 503 就能拉满比例；看每秒错误数和 reason |
-| `403 (ok)` | 应用返回 403，不是网关拦截；网关拦截会是 `403 (owner-mismatch)` |
-| `499 (client-closed)` | 用户关页面/刷新/切网，不是服务端错误 |
-| `NotReady 3.7K` | 3.7K 个智能体在休眠，正常 |
-| 不同副本 Ready 差 1～2 | EndpointSlice 到达时间不同，通常 15 秒内收敛 |
-| `new` / `old` | 集群标签，不是版本 |
-| 3.7K 个 Pod | 是 Workspace 路由条目；休眠的智能体没有运行中的 Pod |
-| 路由表重建尖峰 | 有用户唤醒/休眠，重建是正常动作 |
-
----
-
-## 8. 常用命令
-
-### 8.1 直接看网关指标
+### 7.1 直接读取网关实时指标
 
 ```bash
 kubectl -n agent-deploy-system port-forward deploy/workspace-gateway 9090:9090 &
@@ -345,34 +335,7 @@ curl -s localhost:9090/metrics \
   | grep -E 'workspace_gateway_(cache_synced|route_entries|requests_total|upstream_dial_errors_total|conn_limit_rejected_total|owner_mismatch_total)'
 ```
 
-### 8.2 常用 PromQL
-
-```promql
-# 请求量按状态码与原因
-sum by (cluster, code, reason) (
-  rate(workspace_gateway_requests_total[5m])
-)
-
-# 每个集群的 Ready / NotReady
-max by (cluster) (workspace_gateway_route_entries{ready="ready"})
-max by (cluster) (workspace_gateway_route_entries{ready="not_ready"})
-
-# 网关是否就绪
-workspace_gateway_cache_synced
-up{job="workspace-gateway"}
-
-# 后端连不上
-rate(workspace_gateway_upstream_dial_errors_total[5m])
-
-# 调谐排队 P95
-histogram_quantile(0.95,
-  sum by (le, cluster) (
-    rate(workqueue_queue_duration_seconds_bucket{name="workspace"}[5m])
-  )
-)
-```
-
-### 8.3 查具体用户
+### 7.2 查具体用户后端链路
 
 ```bash
 WS=ws-xxxx
@@ -386,7 +349,7 @@ kubectl -n bocomwork get endpointslice -l kubernetes.io/service-name="$WS-svc" \
   -o jsonpath='{range .items[*]}{range .endpoints[*]}{.conditions.ready}{" "}{end}{end}'; echo
 ```
 
-### 8.4 用唯一标记确认请求走了哪条路
+### 7.3 用唯一标记确认请求走了旧 Ingress 还是统一网关
 
 ```bash
 WS=ws-xxxx
@@ -400,47 +363,123 @@ kubectl -n ingress-nginx logs -l app.kubernetes.io/name=ingress-nginx \
   --since=3m --prefix | grep -F "$MARK"
 ```
 
-- `...:3001` 且带 `<ws>-svc-80`：走旧 Ingress；
-- `...:8080` 且带 `workspace-gateway-8080`：走统一网关。
+- 日志出现 `...:3001` 且带 `<ws>-svc-80` → 走**旧精确 Ingress**；
+- 日志出现 `...:8080` 且带 `workspace-gateway-8080` → 走**统一网关**。
+
+### 7.4 常用 PromQL
+
+```promql
+# 请求量按状态码与原因
+sum by (cluster, code, reason) (
+  rate(workspace_gateway_requests_total[5m])
+)
+
+# 每个集群的 Ready / NotReady 路由数
+max by (cluster) (workspace_gateway_route_entries{ready="ready"})
+max by (cluster) (workspace_gateway_route_entries{ready="not_ready"})
+
+# 网关缓存同步与抓取探活
+workspace_gateway_cache_synced
+up{job="workspace-gateway"}
+
+# 后端拨号失败速率
+rate(workspace_gateway_upstream_dial_errors_total[5m])
+
+# Operator 队列排队延迟 P95（注意标签是 name="workspace"，不是 controller）
+histogram_quantile(0.95,
+  sum by (le, cluster) (
+    rate(workqueue_queue_duration_seconds_bucket{name="workspace"}[5m])
+  )
+)
+```
+
+---
+
+## 8. 关键指标字典
+
+### 8.1 Gateway 指标
+
+| 指标 | 类型 / 关键标签 | 含义 |
+| :--- | :--- | :--- |
+| `workspace_gateway_requests_total` | Counter (`code`, `reason`) | 网关处理的请求数，按状态码和决策原因拆分 |
+| `workspace_gateway_active_connections` | Gauge | 当前进行中的请求与长连接总数 |
+| `workspace_gateway_route_entries` | Gauge (`ready`) | 路由条目数（`ready` / `not_ready`） |
+| `workspace_gateway_cache_synced` | Gauge | 首次路由表同步是否完成（`1` / `0`） |
+| `workspace_gateway_route_lookup_seconds` | Histogram | 内存路由表查找耗时 |
+| `workspace_gateway_route_table_rebuilds_total` | Counter | 路由表快照发布次数 |
+| `workspace_gateway_upstream_dial_errors_total` | Counter | 重试后仍连不上后端 PodIP 的次数 |
+| `workspace_gateway_conn_limit_rejected_total` | Counter | 单 Workspace 并发连接数超限拒绝次数 |
+| `workspace_gateway_owner_mismatch_total` | Counter | 身份与 Workspace 归属不一致次数（观察模式也累计） |
+| `workspace_gateway_ambiguous_host_names` | Gauge | 同名 Workspace 跨命名空间冲突数 |
+| `process_resident_memory_bytes` / `go_memstats_heap_inuse_bytes` | Gauge | 进程实际物理内存（RSS）与 Go 堆内存 |
+| `go_goroutines` / `process_open_fds` | Gauge | 当前协程数与打开的文件/套接字数 |
+| `go_gc_duration_seconds{quantile="1"}` | Gauge | 单次 GC 最大停顿时长 |
+| `up{job="workspace-gateway"}` | Gauge（Prometheus 生成） | 监控是否成功抓取该 Pod（`1` / `0`） |
+
+### 8.2 Operator 指标
+
+| 指标 | 类型 / 关键标签 | 含义 |
+| :--- | :--- | :--- |
+| `workspace_total_instances` | Gauge | 全集群工作空间总数 |
+| `workspace_running_instances` | Gauge | 全集群当前 Running 数 |
+| `workspace_running_peak_instances` | Gauge | 进程内观测到的 Running 峰值（重启归零） |
+| `workspace_running_peak_timestamp_seconds` | Gauge | 峰值首次出现时间戳（秒；Grafana 用 `dateTimeAsIso` 需 `×1000`） |
+| `workspace_active_instances` | Gauge (`phase`) | 按 Phase 统计的实例数 |
+| `workspace_instances_by_namespace` | Gauge (`namespace`, `phase`) | 按命名空间与 Phase 统计（用于对齐门户口径） |
+| `workspace_startup_duration_seconds` | Histogram | `Pending`/`Starting` → `Running` 端到端启动耗时 |
+| `workspace_stuck_starting_instances` | Gauge (`threshold`) | 卡在 Starting 超过 `2m` / `5m` 的实例数 |
+| `workspace_reconcile_duration_seconds` | Histogram | 单次调谐端到端耗时 |
+| `workspace_reconcile_by_path_duration_seconds` | Histogram (`path`) | 按执行路径（`idle_short_circuit`/`steady`/`full`/`delete`）拆分的耗时 |
+| `workspace_reconcile_stage_duration_seconds` | Histogram (`stage`) | 按子阶段（`pvc`/`deployment`/`service`/`ingress`/`netpol`/`status`）拆分的耗时 |
+| `workspace_reconcile_fastpath_total` | Counter (`kind`) | 快路径命中与跳过次数 |
+| `workspace_cache_synced` | Gauge | Informer 首次同步是否完成（`1` / `0`） |
+| `workspace_ingress_mode_instances` | Gauge (`mode`) | 统一网关（`unified_gateway`）与旧 Ingress（`legacy`）分布 |
+| `workspace_runasuser_instances` | Gauge (`mode`) | 非 Root 迁移分布（`root` / `nonroot` / `unknown`） |
+| `controller_runtime_reconcile_errors_total` | Counter (`controller="workspace"`) | 调谐错误数 |
+| `workqueue_depth` / `workqueue_queue_duration_seconds` | Gauge / Histogram (`name="workspace"`) | 队列深度与排队延迟（**无 `controller` 标签**） |
+| `rest_client_requests_total` | Counter (`code`) | Operator 调 K8s APIServer 的状态码分布 |
+| `leader_election_master_status` | Gauge (`name`) | `1` = Leader，`0` = Standby |
+| `workspace_metrics_sync_last_success_timestamp_seconds` | Gauge | 15 分钟周期全量指标同步最近成功时间戳 |
 
 ---
 
 ## 9. 值班 Checklist
 
-### 每分钟/自动巡检
+### 日常 / 自动巡检
 
-- [ ] 网关就绪副本数 = 期望值
-- [ ] `cache_synced` / `up` 全为 1
+- [ ] 网关就绪副本数 = 期望值（4/4）
+- [ ] 所有副本 `cache_synced` 与 `up` 全为 `1`
 - [ ] `upstream_dial_errors_total` 无增长
-- [ ] `owner_mismatch_total` 无增长（开强制前必须为 0）
-- [ ] Operator 有 Leader、缓存已同步
-- [ ] 无 Panic / 超时 / 队列持续积压
+- [ ] `owner_mismatch_total` 无增长（开启强制模式前必须持续为 `0`）
+- [ ] Operator 有且仅有 1 个 Leader、缓存已同步
+- [ ] 无 Panic、无调谐超时、无队列持续积压
 
 ### 用户报障时
 
-- [ ] 先确认是全部、部分还是单个用户
-- [ ] 看 5xx 的 reason，而不是 5xx 百分比
-- [ ] 503 先查 Workspace 是否休眠
-- [ ] 502 先查 Pod、EndpointSlice、节点网络
-- [ ] 404 先查 Workspace 是否存在、Host 是否正确
-- [ ] 403 先区分 `ok` 还是 `owner-mismatch`
-- [ ] 页面慢再查 Operator 队列、调谐耗时、APIServer 限流
+- [ ] 先定影响面：全部 / 部分 / 单个用户
+- [ ] 看 5xx 的绝对速率与 `reason`，不单看 5xx 百分比
+- [ ] `503` 先查 Workspace 是否休眠（`backend-not-ready`）
+- [ ] `502` 查 Pod 存活、EndpointSlice、节点网络、NetworkPolicy
+- [ ] `404` 查 Workspace 是否存在、Host 是否规范、有无歧义主机名
+- [ ] `403` 先区分 `ok`（应用拒绝）还是 `owner-mismatch`（网关拦截）
+- [ ] 创建/唤醒慢查 Operator 队列深度、子阶段耗时、APIServer 429
 
-### 升级/变更后
+### 升级 / 变更后
 
-- [ ] 网关 4/4 Ready
-- [ ] 路由表 4 个副本一致
-- [ ] 新建用户不产生 Ingress
-- [ ] 老用户经旧 Ingress 访问行为不变
-- [ ] 观察 30 分钟无 502/owner-mismatch 增长
+- [ ] 网关 4/4 Ready，4 个副本路由表条目一致
+- [ ] 新建用户不再产生 `<ws>-ingress`（`unified_gateway` 计数增长）
+- [ ] 存量老用户经旧 Ingress 访问行为不变
+- [ ] 连续观察 30 分钟无 `502` / `owner-mismatch` / 内存异常上涨
 
 ---
 
-## 10. 相关文件
+## 10. 相关文件与看板导入
 
-- `deploy/grafana/dashboards/workspace-operator.json`
-- `deploy/grafana/dashboards/workspace-gateway.json`
-- `deploy/prometheus/alert-rules.yaml`
-- `deploy/prometheus/prometheus-agent-deploy.yaml`
-- `deploy/grafana/README.md`
-- `docs/design/workspace_gateway_design.md`
+- **导入看板**：Grafana → Dashboards → New → Import，依次上传以下 JSON 并选择 Prometheus 数据源（`uid` 固定，重复导入直接覆盖）：
+  - [workspace-gateway.json](../../deploy/grafana/dashboards/workspace-gateway.json)（`uid: workspace-gateway`）
+  - [workspace-operator.json](../../deploy/grafana/dashboards/workspace-operator.json)（`uid: workspace-operator`）
+- **配置与文档**：
+  - [alert-rules.yaml](../../deploy/prometheus/alert-rules.yaml)（Operator 告警规则）
+  - [prometheus-agent-deploy.yaml](../../deploy/prometheus/prometheus-agent-deploy.yaml)（Prometheus Agent 部署清单）
+  - [deploy/grafana/README.md](../../deploy/grafana/README.md)（抓取配置、详细指标说明与容量三角）
+  - [workspace_gateway_design.md](../design/workspace_gateway_design.md)（统一入口网关设计实施稿）
