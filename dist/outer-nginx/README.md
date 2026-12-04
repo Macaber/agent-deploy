@@ -8,8 +8,9 @@
 
 ## 目录清单
 
-- `nginx.conf`：替换两台外层 Nginx 的 `/etc/nginx/nginx.conf`
-- `bocomwork.conf`：替换两台外层 Nginx 的 `/etc/nginx/conf.d/bocomwork.conf`
+- `nginx.conf`：替换两台外层 Nginx 部署目录下的 `./config/nginx.conf`（挂载到容器 `/etc/nginx/nginx.conf`）
+- `bocomwork.conf`：替换两台外层 Nginx 部署目录下的 `./config/conf.d/bocomwork.conf`（挂载到容器 `/etc/nginx/conf.d/bocomwork.conf`）
+- `docker-compose.yml`：外层 Nginx 容器编排（新增 `ulimits.nofile=131072` 与 `/var/cache/nginx` 4G `tmpfs`）
 - 集群清单（仓库内已同步修改）：`../../deploy/ingress-deploy.yaml`
 
 ---
@@ -66,27 +67,93 @@ done
 
 ---
 
-## 步骤 2：更新两台外层 Nginx 配置并热加载（逐台切流）
+## 步骤 2：更新两台外层 Nginx 配置并重载（逐台切流）
 
-**先切第 1 台外层 Nginx，验证正常后再切第 2 台**：
+**先切第 1 台外层 Nginx，验证正常后再切第 2 台**（以下命令在各自外层 Nginx 的 Compose 部署目录执行）：
 
 ```bash
-# 1. 备份当前线上配置
-cp /etc/nginx/nginx.conf /etc/nginx/nginx.conf.bak.$(date +%Y%m%d%H%M)
-cp /etc/nginx/conf.d/bocomwork.conf /etc/nginx/conf.d/bocomwork.conf.bak.$(date +%Y%m%d%H%M)
+# 1. 备份当前线上配置与编排文件
+TS=$(date +%Y%m%d%H%M)
+cp ./config/nginx.conf ./config/nginx.conf.bak.$TS
+cp ./config/conf.d/bocomwork.conf ./config/conf.d/bocomwork.conf.bak.$TS
+cp ./docker-compose.yml ./docker-compose.yml.bak.$TS
 
-# 2. 覆盖为本目录下的新配置
-cp ./nginx.conf /etc/nginx/nginx.conf
-cp ./bocomwork.conf /etc/nginx/conf.d/bocomwork.conf
+# 2. 覆写为本目录下的新配置
+# ⚠️ 注意：docker-compose.yml 将 ./config/nginx.conf 作为单文件 bind mount 进容器，
+# 必须用 cp / cat > 原地覆写（切勿 mv 替换，否则 inode 变化导致容器内看不到新配置）。
+cp /path/to/dist/outer-nginx/nginx.conf ./config/nginx.conf
+cp /path/to/dist/outer-nginx/bocomwork.conf ./config/conf.d/bocomwork.conf
+cp /path/to/dist/outer-nginx/docker-compose.yml ./docker-compose.yml
 
-# 3. 语法校验 + 平滑重载（不断现有长连接）
-nginx -t && nginx -s reload
+# 3a. 若仅改了 nginx.conf / bocomwork.conf：确认容器内已生效后平滑重载（不断现有长连接）
+docker exec bocomwork-nginx head -n 15 /etc/nginx/nginx.conf
+docker exec bocomwork-nginx nginx -t && docker exec bocomwork-nginx nginx -s reload
+
+# 3b. 若同步更新了 docker-compose.yml（ulimits + /var/cache/nginx tmpfs）：
+# 需逐台重建容器一次（先在容器内校验语法，再重建，避免配置有误导致容器启动失败）
+docker exec bocomwork-nginx nginx -t
+docker compose up -d   # 若宿主机为旧版 Compose v1 则执行：docker-compose up -d
 
 # 4. 确认新 worker 已加载且错误日志无 Connection refused / timeout
-tail -n 50 /var/log/nginx/bocomwork-80-error.log
+tail -n 50 ./logs/bocomwork-80-error.log
 ```
 
 - 在浏览器验证老集群与新集群（带 `X-Canary`）的页面加载、WebSocket Terminal、SSE 流式输出及 `/bocomwork/workspace-api/` 控制面接口全部正常后，对第 2 台外层 Nginx 重复上述操作。
+
+---
+
+## 步骤 2.5：16C/32G + MinIO 混部宿主机基线与部署后验收
+
+> 容器使用 `network_mode: host`，且与 MinIO 共用宿主机磁盘、网卡与内核连接表；两台外层 Nginx 均需核对以下基线。
+
+### 1. 宿主机内核参数（`/etc/sysctl.d/99-outer-nginx.conf`）
+
+```ini
+net.core.somaxconn = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
+net.ipv4.ip_local_port_range = 10240 65535
+net.netfilter.nf_conntrack_max = 524288
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+fs.file-max = 1048576
+fs.nr_open = 1048576
+```
+
+执行 `sysctl --system` 生效（若节点未加载 `nf_conntrack` 模块导致 `nf_conntrack_max` 不存在，可忽略该行；若开启了 `firewalld`/iptables，则必须保证 ≥ `524288`）。
+
+### 2. 访问日志轮转（`/etc/logrotate.d/bocomwork-nginx`）
+
+`docker-compose.yml` 的 `logging.options.max-size` 只约束 Docker stdout，不约束挂载到 `./logs` 的文件。若 `./logs` 与 MinIO 同盘，必须配置轮转防止撑满磁盘（请将 `/path/to/outer-nginx/logs` 替换为实际绝对路径）：
+
+```conf
+/path/to/outer-nginx/logs/*.log {
+    daily
+    maxsize 500M
+    rotate 10
+    missingok
+    notifempty
+    compress
+    delaycompress
+    dateext
+    sharedscripts
+    postrotate
+        docker exec bocomwork-nginx nginx -s reopen >/dev/null 2>&1 || true
+    endscript
+}
+```
+
+### 3. 部署后容器内验收命令
+
+```bash
+# 1. 确认 worker 数量固定为 8 个（加上 1 个 master 共 9 个进程）
+docker exec bocomwork-nginx ps -ef | grep nginx
+
+# 2. 确认容器内 Max open files 已生效为 131072
+docker exec bocomwork-nginx sh -c 'cat /proc/$(pgrep -f "nginx: master" | head -n1)/limits | grep "Max open files"'
+
+# 3. 确认 /var/cache/nginx 已挂载为 4G tmpfs（不与 MinIO 争抢宿主机磁盘 I/O）
+docker exec bocomwork-nginx df -h /var/cache/nginx
+```
 
 ---
 

@@ -1,0 +1,35 @@
+version: '3'
+services:
+  bocomwork-nginx:
+    image: nginx:1.25.4
+    container_name: bocomwork-nginx
+    privileged: true
+    restart: always
+    environment:
+      TZ: Asia/Shanghai
+      LC_ALL: C.UTF-8
+      LANG: C.UTF-8
+      JAVA_OPTS: "-Dfile.encoding=UTF-8"
+    network_mode: host
+    ulimits:
+      nofile:
+        soft: 131072
+        hard: 131072
+    # 若宿主机使用 Docker Compose v2 且与 MinIO 混部，建议取消下行注释给 Nginx 做内存兜底：
+    # mem_limit: 8g
+    tmpfs:
+      - /var/cache/nginx:size=4g
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "100m"
+        max-file: "1"
+    volumes:
+    - ./config/nginx.conf:/etc/nginx/nginx.conf
+    - ./config/conf.d/:/etc/nginx/conf.d/
+    - ./logs:/var/log/nginx
+    - /data/plugins/:/data/plugins/
+    - /data/nginx/bocomwork:/usr/share/nginx/html/bocomwork
+    - /data/nginx/bocomwork-mobile:/usr/share/nginx/html/bocomwork-mobile
+    - /data/nginx/bocomwork-desktop:/usr/share/nginx/html/bocomwork-desktop
+    - /data/nginx/bocomwork-930:/usr/share/nginx/html/bocomwork-930
