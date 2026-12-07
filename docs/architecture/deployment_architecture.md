@@ -58,7 +58,7 @@ graph TD
 * **组件构成**：`ingress-nginx-controller`（基于 Nginx 的 Kubernetes 官方网关控制器）。
 * **核心作用**：**南北向流量入口与二级域名路由转发。**
 * **具体职责**：
-  * **端口绑定与网络透传**：在物理节点上通过 `hostNetwork: true` 模式运行，直接监听集群物理机的 `80` 和 `443` 端口，实现高性能的流量接入。
+  * **端口绑定与网络透传**：以 Service NodePort `:32080`/`:32443`（Pod 网络）运行，流量可从全集群任意节点进入（方案 B，外层 Nginx upstream 指向全集群节点 `:32080`），实现高性能、可漂移的流量接入。
   * **动态域名解析**：当 Operator 决定启动一个工作空间时，会为其自动创建一个 Ingress 路由规则。Ingress 监听请求的 `Host` 头（如 `ws-dev-user01.bocomwork`），根据域名将流量精确分发到对应用户的 `Service` 上。
   * **长连接（WebSocket）支持**：为开发环境的网页终端（Terminal）、代码热编译等提供持久的、低延迟的 WebSockets 双向通道代理。
 

@@ -5,6 +5,8 @@
 **Single-group layout (default):**
 ```
 cmd/main.go                    Manager entry (registers controllers/webhooks)
+cmd/workspace-gateway/         Unified workspace HTTP entry gateway
+cmd/workspace-gateway-cleanup/ Legacy per-Workspace Ingress migration/rollback CLI
 api/<version>/*_types.go       CRD schemas (+kubebuilder markers)
 api/<version>/zz_generated.*   Auto-generated (DO NOT EDIT)
 internal/controller/*          Reconciliation logic

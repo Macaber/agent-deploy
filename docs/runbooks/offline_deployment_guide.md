@@ -525,7 +525,9 @@ Operator 会据此自动创建以下资源（**无需手工创建**）：
    kubectl apply -f ./deploy/ingress-deploy.yaml
    ```
 
-3. **开启物理机 HostNetwork 模式（推荐，性能最好）**：
+ 3. **网络模式确认（可选）**：
+    当前 `deploy/ingress-deploy.yaml` 默认已是 **Service NodePort `:32080/:32443`**（Pod 网络，与生产方案 B 一致），无需额外 patch。
+    若您的离线环境希望让 ingress 直接占用节点 `80/443` 省去一层转发，可改回 hostNetwork 模式（需确认节点端口无冲突）：
 
    ```bash
    kubectl patch deployment ingress-nginx-controller -n ingress-nginx -p '{"spec":{"template":{"spec":{"hostNetwork":true,"dnsPolicy":"ClusterFirstWithHostNet"}}}}'

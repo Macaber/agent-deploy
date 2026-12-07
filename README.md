@@ -1,6 +1,6 @@
 # agent-deploy (Workspace Operator Platform)
 
-基于 Kubernetes 自定义资源（CRD `workspaces.ai.example.com`）构建的企业级 **Agent 云端工作空间托管平台**。围绕 `Workspace` 声明式 API，系统集成了 **Workspace Operator 控制器**、**API-Server 网关与内置 Web Portal**、**南北向入站路由（Ingress-Nginx）**、**统一出站双防线控制（Envoy + NetworkPolicy + iptables SSRF Guard）**、**OSS CSI + ossfs 1.0 持久化存储底座**、**数据迁移服务（LocalPath→OSS / OSS→OSS）** 以及 **Prometheus/Grafana 可观测性体系**，面向数万存量、数千并发在线 Agent 工作空间场景打造。
+基于 Kubernetes 自定义资源（CRD `workspaces.ai.example.com`）构建的企业级 **Agent 云端工作空间托管平台**。围绕 `Workspace` 声明式 API，系统集成了 **Workspace Operator 控制器**、**API-Server 与内置 Web Portal**、**统一入口网关（Ingress-Nginx + workspace-gateway）**、**统一出站双防线控制（Envoy + NetworkPolicy + iptables SSRF Guard）**、**OSS CSI + ossfs 1.0 持久化存储底座**、**数据迁移服务（LocalPath→OSS / OSS→OSS）** 以及 **Prometheus/Grafana 可观测性体系**，面向数万存量、数千并发在线 Agent 工作空间场景打造。
 
 > **新接手项目 / 生产值班必读**：完整的系统架构图解、各组件内部机制与全链路生产排障实战指南请直接阅读 **[生产架构全景与排障实战手册](docs/architecture/production_architecture_and_troubleshooting.md)**。
 
@@ -8,7 +8,7 @@
 
 ## 系统全景架构
 
-平台遵循**控制面与数据面解耦**原则：API-Server 与 Workspace Operator 负责声明式编排与状态收敛，业务流量由外层 Nginx / Ingress-Nginx（入站）和共享 Envoy / Calico NetworkPolicy（出站）承载，持久化数据由 OSS CSI 四组件（ossfs 1.0 FUSE Pod）直接落盘到对象存储。
+平台遵循**控制面与数据面解耦**原则：API-Server 与 Workspace Operator 负责声明式编排与状态收敛，业务流量由外层 Nginx → Ingress-Nginx → workspace-gateway（入站）和共享 Envoy / Calico NetworkPolicy（出站）承载，持久化数据由 OSS CSI 四组件（ossfs 1.0 FUSE Pod）直接落盘到对象存储。
 
 ```mermaid
 flowchart TB
@@ -25,8 +25,8 @@ flowchart TB
 
     subgraph InboundPlane["入站数据面 (External -> Pod)"]
         OuterNginx["外层 Nginx (生产网关)\nCookie oa -> Host 改写 & Canary 分流"]
-        Ingress["ingress-nginx-controller (hostNetwork :80/:443)"]
-        Svc["Workspace Service (ClusterIP :80)"]
+        Ingress["ingress-nginx-controller (Service NodePort :32080/:32443)"]
+        Gateway["workspace-gateway (4副本)\nHost -> Workspace -> Ready Pod"]
     end
 
     subgraph WorkloadPlane["Agent 计算与存储面 (ns: bocomwork / ack-csi-fuse)"]
@@ -50,12 +50,14 @@ flowchart TB
 
     User -->|"HTTP/WS/SSE"| OuterNginx
     OuterNginx -->|"Host: ws-{user}.bocomcode"| Ingress
-    Ingress --> Svc --> Pod
+    Ingress -->|"静态泛域名 *.bocomcode"| Gateway
+    Gateway --> Pod
 
     Admin -->|"Portal / REST API"| APISrv
     APISrv -->|"Informer Watch + 写 CR/CM"| K8sAPI
     Op <-->|"Watch & Reconcile"| K8sAPI
-    Op -.->|"编排 Deploy/Svc/Ingress/PV/PVC/NetPol"| Pod
+    Op -.->|"编排 Deploy/Svc/PV/PVC/NetPol (跳过新用户 Ingress)"| Pod
+    Gateway -.->|"Watch Workspace/EndpointSlice"| K8sAPI
 
     Pod -->|"HTTP_PROXY :3128 (域名白名单)"| Proxy
     Pod -->|"直连 (IP白名单 / DNS / 基础服务)"| NetPol
@@ -77,9 +79,10 @@ flowchart TB
 
 | 组件 | 源码入口 | 生产部署位置 | 副本 / 形态 | 核心职责 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Workspace Operator** | `cmd/main.go`<br>`internal/controller/` | `agent-deploy-system`<br>`agent-deploy-controller-manager` | Deployment 2 副本<br>（1 主 1 备，硬反亲和） | 监听 `Workspace` CR，编排静态 OSS PV/PVC、Deployment、Service、Ingress、共享 NetworkPolicy；管理 `idleTimeout` 休眠、非 Root 守卫、统一出站接管、Prometheus 指标与主备指标代理 |
+| **Workspace Operator** | `cmd/main.go`<br>`internal/controller/` | `agent-deploy-system`<br>`agent-deploy-controller-manager` | Deployment 2 副本<br>（1 主 1 备，硬反亲和） | 监听 `Workspace` CR，编排静态 OSS PV/PVC、Deployment、Service、共享 NetworkPolicy；统一网关模式跳过新用户 Ingress；管理 `idleTimeout` 休眠、非 Root 守卫、统一出站接管、Prometheus 指标与主备指标代理 |
 | **API-Server & Portal** | `cmd/api-server/`<br>`web/portal/` | `default`<br>`api-server` | Deployment 3 副本<br>NodePort `30000` / `:3000` | 对外暴露 RESTful API 与单文件内嵌 Web 控制台（目录分页、Studio 编排、出站白名单管理、批量重启）；内置 5 万级 Informer 本地物化缓存、SSE 事件推送与 Ingress 探活 |
-| **Ingress-Nginx** | `deploy/ingress-deploy.yaml` | `ingress-nginx`<br>`ingress-nginx-controller` | Deployment 2 副本<br>`hostNetwork: true` | 监听物理机 `80`/`443`，按 Host（`<ws>.bocomcode`）将 HTTP / WebSocket / SSE 长连接路由至目标 Workspace Service |
+| **统一入口网关** | `cmd/workspace-gateway/`<br>`deploy/workspace-gateway-deploy.yaml` | `agent-deploy-system`<br>`workspace-gateway` + 静态泛域名 Ingress | Deployment 4 副本<br>PDB `minAvailable: 2` | 承接 `*.bocomcode` 全部 Workspace HTTP/WebSocket/SSE 请求；按 Host 查内存路由表并转发到 Ready Pod，支持长连接、限流、优雅下线与 Prometheus 指标 |
+| **Ingress-Nginx** | `deploy/ingress-deploy.yaml` | `ingress-nginx`<br>`ingress-nginx-controller` | Deployment 2 副本<br>Service NodePort `32080/32443` | 以 NodePort 承接外层 Nginx（`dist/outer-nginx/`，全集群节点 `:32080`）流量，通过唯一泛域名规则把 Workspace 流量转给 `workspace-gateway`；入口配置不随用户数变化 |
 | **统一出站代理体系** | `internal/egress/`<br>`cmd/egress-guard/`<br>`cmd/egress-sync/` | `agent-deploy-system`<br>`workspace-egress` | Deployment 2 副本<br>Service `:3128` | `allowlist` 模式下承接 HTTP/HTTPS 域名白名单代理；`egress-guard` 通过 iptables（UID 101）防 SSRF；`egress-sync` 监听 ConfigMap 原子热更新 Envoy 文件 RDS 路由并上报加载状态 |
 | **OSS CSI 存储四组件** | `deploy/oss/`<br>`deploy/oss-public/` | `default` (`csi-controller-oss` / `csi-plugin-oss`)<br>`ack-csi-fuse` (FUSE Pod) | Controller 1 副本<br>Node Plugin DaemonSet<br>每卷 1 个 FUSE Pod | **生产唯一存储底座（OSS + ossfs 1.0）**；支持独立工作区静态 PV（`/workspaces/<ws>`，RWX，Retain）、公共共享卷（`global-oss-share-pvc`）与 ConfigMap 挂载 |
 | **数据迁移服务** | `cmd/migrate-server/`<br>`cmd/oss-migrate-server/` | `default` | `migrate-server` DaemonSet (`:30080`)<br>`oss-migrate-server` Deploy (`:30081`) | `migrate-server` 负责节点 LocalPath→OSS 迁移与安全清理；`oss-migrate-server` 负责 OSS→OSS 跨前缀/跨 Bucket 迁移，均内置独立 Web 控制台与安全防覆盖语义 |
@@ -108,6 +111,11 @@ flowchart TB
 - **大规模性能优化（已落地任务包 A & D）**：
   - **Operator**：Informer 缓存全面裁剪（剥离 `managedFields`、Pod `Spec`、Deployment `Template.Spec`），PV/PVC 跳过缓存，`GOMEMLIMIT=3200MiB`（4Gi Limit）；休眠态稳态短路（0 次直连读）；Deployment `ai.example.com/spec-hash` 缓存比对免回源；`RevisionHistoryLimit=0`。
   - **API-Server**：Informer 双层内存物化缓存 + 防抖索引（5 万条分页实测 P99 `2.28ms`），gzip 响应压缩，异步 `202` + SSE `/api/workspaces/events`，Ingress 探活连接复用率 `97.4%`，`batch-restart` 支持 gzip 压缩与 ConfigMap 自动分片。
+- **统一入口网关（v1.0.46 已投产）**：
+  - 新 Workspace 不再创建 `<ws>-ingress`，`ingress-nginx` 只保留一条 `*.bocomcode` 静态泛域名规则，入口配置规模与用户数脱钩。
+  - `workspace-gateway` 4 副本多活，监听 Workspace 与 EndpointSlice，按 Host 查内存路由表并转发 Ready Pod；路由表原子替换，不影响已建立 WebSocket/SSE。
+  - 休眠/停止/启动中返回 `503 + Retry-After: 3 + X-Gateway-Reason: backend-not-ready`；按 Workspace 限并发，发布时先摘 readiness 再排空连接。
+  - 存量精确 Ingress 优先于泛域名，可分批删除完成迁移；`workspace-gateway-cleanup` 支持 `--phases/--limit/--workspaces` 与 `--rebuild` 回滚。
 
 ---
 
@@ -117,7 +125,9 @@ flowchart TB
 ├── api/v1alpha1/                  # Workspace CRD 定义 (workspace_types.go) 与自动生成代码
 ├── cmd/
 │   ├── main.go                    # workspace-operator 启动入口（缓存裁剪、选主、指标代理、参数解析）
-│   ├── api-server/                # API-Server 网关、workspaceCache、batch-restart、egress API、内嵌 portal.html
+│   ├── api-server/                # API-Server、workspaceCache、batch-restart、egress API、内嵌 portal.html
+│   ├── workspace-gateway/         # 统一入口网关（Host 路由、内存路由表、长连接代理、指标）
+│   ├── workspace-gateway-cleanup/ # 存量 Ingress 分批清理与回滚重建工具
 │   ├── egress-guard/              # 代理 Pod init 容器：iptables 锁死 Envoy (UID 101) 防 SSRF
 │   ├── egress-sync/               # 代理 Pod init/sidecar/探针三合一：watch ConfigMap 热更 Envoy 路由
 │   ├── migrate-server/            # DaemonSet：节点 LocalPath -> OSS 迁移服务与内嵌控制台
@@ -130,7 +140,8 @@ flowchart TB
 ├── deploy/                        # 生产离线交付包与运维清单
 │   ├── install.yaml               # Operator 一键安装清单（由 config/default 生成，勿直接手改）
 │   ├── api-server-deploy.yaml     # API-Server 3 副本 + PDB + Service/Ingress + Egress/BatchRestart RBAC
-│   ├── ingress-deploy.yaml        # Ingress-Nginx 控制器（hostNetwork + 高并发调优参数）
+│   ├── ingress-deploy.yaml        # Ingress-Nginx 控制器（Service NodePort 32080/32443 + 高并发调优参数）
+│   ├── workspace-gateway-deploy.yaml # 统一入口网关（4副本 + 泛域名 Ingress + Service/PDB/RBAC）
 │   ├── production-egress/         # 统一出站生产安装清单（egress-install.{production,old,new}.yaml & legacy 初始配置）
 │   ├── oss/ & oss-public/         # 【生产主线】OSS CSI Controller/Plugin/Secret/SC 及公共共享 PV/PVC 模板
 │   ├── migrate-server-deploy.yaml # LocalPath -> OSS 迁移 DaemonSet 清单
@@ -163,7 +174,7 @@ flowchart TB
 - [API-Server 接口调用手册](docs/reference/api_manual.md) — REST API 参数与响应示例。
 
 ### 3. 网络与安全专题
-- [入站网络流量全路径（外部 → Agent Pod）](docs/architecture/network_flow_external_to_pod.md) — 外层 Nginx、Ingress-Nginx、Service 与大规模 Reload 瓶颈解析。
+- [入站网络流量全路径（外部 → Agent Pod）](docs/architecture/network_flow_external_to_pod.md) — 外层 Nginx、Ingress-Nginx、workspace-gateway 与统一入口路由解析。
 - [出站网络与统一白名单架构（Agent Pod → 外部）](docs/architecture/network_flow_pod_to_external.md) — Envoy 正向代理、Calico NetworkPolicy 与 `egress-guard` 防 SSRF 原理。
 - [Workspace 非 Root 化迁移 Runbook](docs/runbooks/workspace-nonroot-migration.md) — UID 10001 切换顺序、存量 PV 重建铁律与回滚方案。
 
@@ -243,8 +254,9 @@ kubectl apply -f deploy/oss/csi-plugin.yaml
 kubectl apply -f deploy/oss/csi-controller.yaml
 kubectl apply -f deploy/oss/storageclass.yaml
 
-# 2. 部署 Ingress-Nginx 网关
+# 2. 部署 Ingress-Nginx 与统一入口网关
 kubectl apply -f deploy/ingress-deploy.yaml
+kubectl apply -f deploy/workspace-gateway-deploy.yaml
 
 # 3. 部署 Workspace Operator（请先将 deploy/install.yaml 中的 __CLUSTER_PROTECTED_CIDRS__ 替换为本集群实际网段）
 kubectl apply -f deploy/install.yaml

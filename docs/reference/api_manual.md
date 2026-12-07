@@ -337,5 +337,5 @@ API-Server 作为一个轻量级网关/控制面板服务，用于与 Kubernetes
    - **阻断环境变量互现 (`EnableServiceLinks: false`)**：默认关闭同 Namespace 下其他 Service 的环境变量注入，彻底解决 `ws-a` 在容器环境变量中嗅探到 `ws-b` 内网路由地址的问题。
    - **阻断 K8s API 访问 (`AutomountServiceAccountToken: false`)**：默认不挂载 ServiceAccount Token，防止 Agent 容器内调用 K8s API 进行集群侦察。
 3. **网络隔离 (NetworkPolicy 自定义管控)**：
-   - **入站（Ingress）不限制端口与协议**：命名空间级共享模板的入站规则为空，等价于**所有来源、所有端口、所有协议（含 ICMP）放行**。这是 Task 2.1 收敛为单一共享模板后的**有意取舍**：各 Workspace 业务端口不同，且 Ingress controller 可能 SNAT 或使用 hostNetwork，静态模板无法在不误伤流量的前提下按端口收口；该模板的安全边界是**出站隔离**（见下一条）。"外部流量可访问 Workspace HTTP 端口"的语义不变，但不再承诺"其他端口与 ICMP 不放行"。
+   - **入站（Ingress）不限制端口与协议**：命名空间级共享模板的入站规则为空，等价于**所有来源、所有端口、所有协议（含 ICMP）放行**。这是 Task 2.1 收敛为单一共享模板后的**有意取舍**：各 Workspace 业务端口不同，且入站路径（NodePort 转发 SNAT、`workspace-gateway` 直连 Pod IP）来源 IP 不固定，静态模板无法在不误伤流量的前提下按端口收口；该模板的安全边界是**出站隔离**（见下一条）。"外部流量可访问 Workspace HTTP 端口"的语义不变，但不再承诺"其他端口与 ICMP 不放行"。
    - **出站（Egress）管控**：放行 DNS 与公网，Ingress 入站连接的响应回包自动放行；默认排除常用私网、CGNAT 和链路本地网段。内部白名单（如私有 LLM 网关）与集群内共享服务（如 OTel Collector）的放行已收敛为**集群级**配置：请使用 controller-manager 的 `NETPOL_ALLOWED_NAMESPACES` 环境变量（或 `--netpol-allowed-namespaces` 参数）；per-workspace 的 `allowedCIDRs` / `allowedNamespaces` **已废弃**（仍接受但忽略）。

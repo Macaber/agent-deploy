@@ -2,7 +2,7 @@
 
 > **文档定位**：面向**新接手项目的研发/运维工程师**与**生产值班排障人员**的总纲级手册。  
 > **覆盖范围**：系统全景架构、Kubernetes 对象拓扑、**Workspace Operator**、**API-Server & Portal**、**入站/出站网络（Ingress + 统一出站 Envoy/NetworkPolicy/Guard）**、**OSS CSI + ossfs 1.0 存储与数据迁移**、**Agent Pod 生命周期**、**Prometheus/Grafana 可观测性** 以及 **生产发布红线与应急回退**。  
-> **代码基线**：基于当前仓库主干（`workspace-operator:v1.0.45` + `api-server:v1.0.42`，已合入 5 万级规模优化任务包 A & D 及 `EGRESS_ENABLED=true` 统一出站能力）源码与部署清单逐行核对编写。
+> **代码基线**：基于当前仓库主干（`workspace-operator:v1.0.46` + `workspace-gateway:v0.1.0` + `api-server:v1.0.42`，已合入统一入口网关、5 万级规模优化任务包 A & D 及 `EGRESS_ENABLED=true` 统一出站能力）源码与部署清单逐行核对编写。
 
 ---
 
@@ -28,7 +28,7 @@
   - [4.2 HTTP 路由权限边界与核心机制](#42-http-路由权限边界与核心机制)
   - [4.3 API-Server 生产高频故障排查手册](#43-api-server-生产高频故障排查手册)
 - [5. 网络体系深度架构与排障实战（入站 + 出站双防线）](#5-网络体系深度架构与排障实战入站--出站双防线)
-  - [5.1 入站链路（外部 → 外层 Nginx → Ingress-Nginx → Service → Agent Pod）](#51-入站链路外部--外层-nginx--ingress-nginx--service--agent-pod)
+  - [5.1 入站链路（外部 → 外层 Nginx → Ingress-Nginx → workspace-gateway → Agent Pod）](#51-入站链路外部--外层-nginx--ingress-nginx--workspace-gateway--agent-pod)
   - [5.2 入站网络生产高频故障排查手册](#52-入站网络生产高频故障排查手册)
   - [5.3 出站链路（统一出站白名单：Envoy + NetworkPolicy + egress-guard）](#53-出站链路统一出站白名单envoy--networkpolicy--egress-guard)
   - [5.4 出站网络生产高频故障排查手册](#54-出站网络生产高频故障排查手册)
@@ -51,8 +51,8 @@
 
 `agent-deploy` 本质上是一套 **Kubernetes 原生的云端 Agent 工作空间（Workspace-as-a-Service）编排与治理平台**。每个用户的云端开发环境/Agent 实例抽象为一个 `Workspace` CR（`ai.example.com/v1alpha1`），底层由 4 条相对独立又紧密协作的链路组成：
 
-1. **控制面（Control Plane）**：`api-server` 接管前端 Portal 与外部系统请求，操作 `Workspace` CR 和出站配置 `ConfigMap`；`workspace-operator` 监听变更并调谐出所有底层 K8s 子资源（PV/PVC、Deployment、Service、Ingress、NetworkPolicy）。
-2. **入站数据面（Inbound Data Plane）**：浏览器/WebIDE 请求**不经过 API-Server**，而是经由「外层生产 Nginx → `ingress-nginx-controller` → `<ws>-svc` → Agent Pod」。
+1. **控制面（Control Plane）**：`api-server` 接管前端 Portal 与外部系统请求，操作 `Workspace` CR 和出站配置 `ConfigMap`；`workspace-operator` 监听变更并调谐出所有底层 K8s 子资源（PV/PVC、Deployment、Service、NetworkPolicy；统一网关模式跳过单 Workspace Ingress）。
+2. **入站数据面（Inbound Data Plane）**：浏览器/WebIDE 请求**不经过 API-Server**，而是经由「外层生产 Nginx → `ingress-nginx-controller`（唯一泛域名规则） → `workspace-gateway` → Agent Pod」。
 3. **出站数据面（Outbound Data Plane）**：Agent Pod 访问外部大模型 API 或内网服务时，经由「`HTTP_PROXY` → 共享 Envoy 代理（+ `egress-guard` iptables 防 SSRF）」与「Calico NetworkPolicy 默认拒绝/白名单」双防线。
 4. **持久化存储面（Storage Plane）**：生产唯一方案为 **OSS 对象存储 + ossfs 1.0**，没有独立的后台同步进程，数据经「Agent Pod `/workspace` → 内核 FUSE → `ack-csi-fuse` 命名空间内的独立 FUSE Pod（ossfs 1.0）→ OSS Bucket」。
 
@@ -67,8 +67,8 @@ flowchart TB
 
     subgraph Gateway["网关与入站数据面"]
         OuterNginx["外层生产 Nginx (集群外)\n1. Cookie oa -> Host: ws-{user}.bocomcode\n2. X-Canary 灰度路由 (老/新集群)"]
-        IC["ingress-nginx-controller\nns: ingress-nginx, 2副本, hostNetwork :80/:443"]
-        WSSvc["Service: {ws}-svc\nClusterIP :80 -> targetPort http"]
+        IC["ingress-nginx-controller\nns: ingress-nginx, 2副本\nService NodePort :32080/:32443"]
+        WSGW["workspace-gateway\nns: agent-deploy-system, 4副本\n:8080 入口 / :9090 ops\nHost -> 内存路由表 -> PodIP"]
     end
 
     subgraph CtrlPlane["控制面 (不承载业务数据流)"]
@@ -104,13 +104,14 @@ flowchart TB
 
     Browser -->|"GET/WS /bocomwork/ws/{user}/"| OuterNginx
     OuterNginx -->|"Host: ws-{user}.bocomcode"| IC
-    IC -->|"按 Host 匹配 {ws}-ingress"| WSSvc
-    WSSvc -->|"Endpoints (Readiness 过滤)"| Pod
+    IC -->|"静态泛域名 *.bocomcode"| WSGW
+    WSGW -->|"EndpointSlice/Pod Ready 过滤"| Pod
 
     OpsUser -->|"Portal / API"| APISrv
     APISrv <-->|"Informer Watch + 写 CR/CM"| K8sAPI
     Operator <-->|"Watch & Reconcile"| K8sAPI
     APISrv -.->|"读/写 policy.json"| EgressCM
+    WSGW -.->|"Watch Workspace + EndpointSlice/Pod"| K8sAPI
     Operator -.->|"Watch 策略 & 编排子资源"| Deploy
     Deploy --> Pod
 
@@ -137,6 +138,7 @@ flowchart TB
 flowchart LR
     subgraph NS_SYS["Namespace: agent-deploy-system (核心控制与出站)"]
         MGR["Deploy: agent-deploy-controller-manager (2副本)"]
+        GWD["Deploy & Svc: workspace-gateway (4副本)\nIngress: workspace-unified-wildcard-ingress"]
         LEASE["Lease: fcd9fd4d.example.com (选主锁)"]
         MSVC["Svc: agent-deploy-controller-manager-metrics-service (:8080)"]
         EGRP["Deploy & Svc: workspace-egress (2副本, :3128)"]
@@ -154,7 +156,7 @@ flowchart LR
     end
 
     subgraph NS_ING["Namespace: ingress-nginx (入站网关)"]
-        INGC["Deploy: ingress-nginx-controller (2副本, hostNetwork)"]
+        INGC["Deploy: ingress-nginx-controller (2副本, NodePort :32080)\nSvc: ingress-nginx-controller (NodePort 32080/32443)"]
         INGCM["CM: ingress-nginx-controller"]
     end
 
@@ -165,7 +167,7 @@ flowchart LR
     subgraph NS_BIZ["Namespace: bocomwork (业务租户主命名空间)"]
         WSCR["Workspace CR: ws-{userId}"]
         WSD["Deployment: ws-{userId}-deploy\nPod: ws-{userId}-deploy-xxx"]
-        WSN["Svc: ws-{userId}-svc\nIngress: ws-{userId}-ingress"]
+        WSN["Svc: ws-{userId}-svc (Phase 1 数据源)\n新 Workspace 不再创建 {ws}-ingress"]
         WSPVC["PVC: ws-{userId}-pvc (RWX, 无OwnerRef)"]
         WSNP["Shared NetPols:\nworkspace-shared-netpol\nworkspace-egress-v1\nworkspace-shared-ingress\nworkspace-egress-unrestricted"]
     end
@@ -190,9 +192,10 @@ flowchart LR
 
 | 组件 | Namespace | 控制器 / 副本 | 生产镜像（基线） | 端口与探针 | ServiceAccount / 关键 RBAC |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Workspace Operator** | `agent-deploy-system` | Deploy `agent-deploy-controller-manager`（2 副本，硬反亲和，`maxSurge: 0`） | `workspace-operator:v1.0.45` | `:8080/metrics`（明文 HTTP）<br>`:8081/healthz`, `/readyz` | SA `agent-deploy-controller-manager`；ClusterRole `agent-deploy-manager-role` + Role `agent-deploy-leader-election-role`（含本 ns ConfigMap 写权限） |
+| **Workspace Operator** | `agent-deploy-system` | Deploy `agent-deploy-controller-manager`（2 副本，硬反亲和，`maxSurge: 0`） | `workspace-operator:v1.0.46` | `:8080/metrics`（明文 HTTP）<br>`:8081/healthz`, `/readyz` | SA `agent-deploy-controller-manager`；ClusterRole `agent-deploy-manager-role` + Role `agent-deploy-leader-election-role`（含本 ns ConfigMap 写权限） |
+| **Workspace Gateway** | `agent-deploy-system` | Deploy `workspace-gateway`（4 副本，PDB `minAvailable: 2`） | `workspace-gateway:v0.1.0` | 入口 `:8080`<br>Ops `:9090/metrics,/readyz,/healthz` | SA `workspace-gateway`；可读 Workspace/Pod/EndpointSlice，转发目标仅来自内存路由表 |
 | **API-Server** | `default` | Deploy `api-server`（3 副本，PDB `minAvailable: 1`） | `api-server:v1.0.42`（内嵌 `portal.html`） | `:3000` / NodePort `30000`<br>Live: `/health`<br>Ready: `/healthz`（缓存就绪） | SA `api-server-sa`；ClusterRole `api-server-clusterrole` + Role `api-server-egress` (`agent-deploy-system`) + Role `api-server-batch-restart` (`default`) |
-| **Ingress Controller** | `ingress-nginx` | Deploy `ingress-nginx-controller`（2 副本，`hostNetwork: true`） | `ingress-nginx/controller` | 节点 `:80` / `:443`<br>Webhook `:8443`<br>Health `:10254/healthz` | SA `ingress-nginx`；ValidatingWebhook `ingress-nginx-admission`（`failurePolicy: Fail`） |
+| **Ingress Controller** | `ingress-nginx` | Deploy `ingress-nginx-controller`（2 副本，Pod 网络，反亲和） | `ingress-nginx/controller` | Service NodePort `32080` / `32443`<br>Webhook `:8443`<br>Health `:10254/healthz` | SA `ingress-nginx`；ValidatingWebhook `ingress-nginx-admission`（`failurePolicy: Fail`） |
 | **Egress Proxy** | `agent-deploy-system` | Deploy `workspace-egress`（2 副本） | init `workspace-egress-guard:v1.0.1`<br>init/sync `api-server:v1.0.42`<br>main `envoyproxy/envoy:v1.40.2` | Proxy `:3128`<br>Envoy Admin `127.0.0.1:9901`<br>Sync Ready `127.0.0.1:9902/ready` | SA `workspace-egress`（关闭自动挂载，仅 `sync` 挂载 projected `api-token`）；Role `workspace-egress-sync` |
 | **OSS CSI Controller** | `default` | Deploy `csi-controller-oss`（1 副本） | `acs/csi-plugin:v1.36.2`<br>`csi-attacher:v4.4.3` | Unix Socket `/csi/csi.sock` | SA `csi-oss-admin`（ClusterRole 管理 `pods`/`volumeattachments`/`secrets`/`leases`） |
 | **OSS CSI Node Plugin** | `default` | DaemonSet `csi-plugin-oss`（每节点 1 个，`hostNetwork`/`hostPID`） | `acs/csi-plugin:v1.36.2`<br>`csi-node-driver-registrar:v2.8.0` | `/var/lib/kubelet/csi-plugins/ossplugin.csi.alibabacloud.com/csi.sock` | SA `csi-oss-admin`；`privileged: true`；`/var/lib/kubelet` & `/run/fuse.ossfs` `Bidirectional` |
@@ -211,7 +214,7 @@ flowchart LR
 5. **单 Workspace 级 `spec.networkPolicy.{blockedCIDRs,allowedCIDRs,allowedNamespaces}` 已废弃且被忽略**：当前采用**命名空间级共享策略**，单实例自定义规则会触发 Warning 事件 `NetworkPolicyOverridden` 并被忽略；全局例外请用 `NETPOL_ALLOWED_NAMESPACES`（legacy）或统一出站白名单（allowlist）。
 6. **`deploy/install.yaml` 里的 `EGRESS_ENABLED` 必须与线上一致，且 `__CLUSTER_PROTECTED_CIDRS__` 是刻意留的占位符**：直接拿未替换的模板或旧版 `install.yaml` 执行 `kubectl apply` 会导致**静默关闭出站接管**或所有 allowlist 调谐报错。
 7. **`workspace-operator` 缓存里的 Deployment 没有容器 Spec**：为了压降 5 万存量下的内存，Informer 缓存会剥离 Pod `Spec` 和 Deployment `Template.Spec`（仅留 `spec-hash` 注解与 `SecurityContext`）。任何修改 Deployment 的逻辑必须经由 `APIReader` 直连回源。
-8. **目前生产仍是 Deployment 模式 + 每 Workspace 独立 Ingress/Service**：`docs/design/scale_50k_plan.md` 中任务包 A（Operator 缓存与休眠短路）和 D（API-Server 5 万级优化）已上线；任务包 B（统一动态网关去 Ingress/Service）、C（裸 Pod 编排）、F（多 Bucket/JuiceFS）尚在设计或待实施阶段。
+8. **入口已收敛为统一网关，计算仍是 Deployment 模式**：`workspace-gateway` 与静态泛域名 Ingress 已投产；新 Workspace 不再创建独立 Ingress，存量 Ingress 需分批清理。Phase 1 仍保留 Service/EndpointSlice 作为网关数据源；Phase 2 去 Service 化尚未实施。
 9. **`api-server` 文档与实际代码的三处差异**：
    - `docs/reference/api_manual.md` 写 `/api/workspaces*` 受登录鉴权保护，但实际代码仅对 `/api/egress/*` 和 `/api/workspaces/batch-restart` 启用 `requireAuth`，普通 `/api/workspaces*` 均为公开接口；
    - 文档写创建/唤醒轮询超时 90s，实际代码 `WORKSPACE_POLL_TIMEOUT` 默认 **30s**（Ingress `proxy-read-timeout` 为 90s）；
@@ -527,7 +530,7 @@ flowchart LR
 | `/health` / `/healthz` | `GET` | 公开 | `/health` 存活探针恒 200；`/healthz` 就绪探针在 `workspaceCache.isReady()` 前返回 **503** |
 | `/api/login` / `/api/logout` / `/api/auth/check` | `POST`/`GET` | 公开 | 仅当环境变量 `USERNAME` 非空时开启鉴权；Cookie `session_token = sha256(USERNAME:PASSWORD)` |
 | `/api/workspaces` | `GET` | **公开** | 无 `userId`：读 `Snap` 分页/过滤（`pageSize` 上限默认 `200`）；有 `userId` 且 `summary=true` 读 `Pending`，否则直连 K8s 取全量 Spec |
-| `/api/workspaces` | `POST` | **公开** | 创建/更新 CR；`?async=true` 立即返 `202`；默认同步阻塞轮询（`WORKSPACE_POLL_TIMEOUT` 默认 **30s**）+ Ingress 探活，成功 `200`、失败 `503`、超时 `504` |
+| `/api/workspaces` | `POST` | **公开** | 创建/更新 CR；`?async=true` 立即返 `202`；默认同步阻塞轮询（`WORKSPACE_POLL_TIMEOUT` 默认 **30s**）+ 入口探活，成功 `200`、失败 `503`、超时 `504` |
 | `/api/workspaces/stats` / `status` / `events` / `export-oa` | `GET` | **公开** | `stats` O(1) 统计；`status` 单实例摘要；`events` SSE 推送（15s 心跳，不走 gzip）；`export-oa` 导出 CSV |
 | `/api/workspaces/stop` / `wakeup` | `POST` | **公开** | `stop` 设 `spec.stopped=true`；`wakeup` 置 `false` + 刷 `lastActiveTime`（不存在返 `404`，同步默认等 `30s` + 探活） |
 | `/api/workspaces/batch-restart` | `GET`/`POST`/`DELETE` | **需登录** | 批量分批唤醒 `Sleeping`/`Stopped` 工作空间；状态 gzip 存 `default/api-server-batch-restart`（超 800KiB 自动拆分 `shard-0..15`） |
@@ -550,8 +553,8 @@ flowchart LR
   ```
 
 #### 故障 A2：创建/唤醒接口返回 `504 Gateway Timeout`（但 Pod 其实已经 Running！）
-- **这是生产极高频问题，90% 出在 Ingress 探活不匹配或超时配置**：
-  1. **探活 Cookie 不匹配**：在 `bocomwork` 命名空间，`probeWorkspaceViaIngress` 发送的探活头是 `Cookie: oa=<userId>; WorkspaceUser=<userId>`（取的是 `userId` 而非 `oa` 标签）。若外层 Nginx 路由规则依赖与 `userId` 不同的 OA 值，探活会持续收到 404/400/502 直至 30s 超时！
+- **这是生产极高频问题，重点看入口探活是否匹配或超时**：
+  1. **探活 Cookie 不匹配**：在 `bocomwork` 命名空间，入口探活发送的探活头是 `Cookie: oa=<userId>; WorkspaceUser=<userId>`（取的是 `userId` 而非 `oa` 标签）。若外层 Nginx 路由规则依赖与 `userId` 不同的 OA 值，探活会持续失败直至 30s 超时！
   2. **探活地址集群内不可达**：未设置 `WORKSPACE_INGRESS_PROBE_URL`，而 `WORKSPACE_BASE_URL` 指向集群内无法回环访问的外部 VIP，导致每次探活 2s 网络超时。
   3. **灰度集群忘配 `CANARY` 环境变量**：灰度集群未设 `CANARY=new`，探活请求被打到老集群，找不到新集群刚起的工作空间返回 404/502。
   4. **冷启动本身超过 30s**：默认 `WORKSPACE_POLL_TIMEOUT=30s`；若将其调大到 >90s 却未同步调大 `api-server-ingress` 的 `proxy-read-timeout: "90"`，Nginx 会直接截断返回 HTML 504。
@@ -613,35 +616,38 @@ flowchart LR
 ## 5. 网络体系深度架构与排障实战（入站 + 出站双防线）
 
 生产上网络问题占比最高，排查前务必先区分**方向**：
-- **入站问题（用户打不开页面 / WebSocket 断连 / 502 / 504）** → 查「外层 Nginx → `ingress-nginx` → `<ws>-svc` → Pod」。
+- **入站问题（用户打不开页面 / WebSocket 断连 / 502 / 504）** → 查「外层 Nginx → `ingress-nginx`（泛域名规则） → `workspace-gateway` → Pod」。
 - **出站问题（Agent 调大模型失败 / DNS 超时 / `403 server: envoy` / 503）** → 查「`HTTP_PROXY` → `workspace-egress`（Envoy + `egress-guard` + `egress-sync`）与 Calico NetworkPolicy」。
 
-### 5.1 入站链路（外部 → 外层 Nginx → Ingress-Nginx → Service → Agent Pod）
+### 5.1 入站链路（外部 → 外层 Nginx → Ingress-Nginx → workspace-gateway → Agent Pod）
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Browser as 开发者浏览器 / WebIDE
     participant Outer as 外层生产 Nginx (集群外)
-    participant IC as ingress-nginx-controller (hostNetwork 80)
-    participant Svc as Service {ws}-svc (80)
+    participant IC as ingress-nginx-controller (NodePort 32080)
+    participant GW as workspace-gateway (:8080)
     participant Pod as Agent Pod ({port})
 
     Browser->>Outer: HTTP/WS/SSE GET /bocomwork/ws/user01/...<br/>Cookie oa=user01 (可选 X-Canary=new)
     Note over Outer: 1. 从 Cookie oa (兜底 Referer) 提取 $ws_user_id<br/>   缺失直接返回 HTTP 400<br/>2. 改写 Host = ws-user01.bocomcode<br/>3. 剥离 /bocomwork 前缀<br/>4. 按 X-Canary 选老集群 / 新集群 upstream
-    Outer->>IC: 80端口 Host=ws-user01.bocomcode URI=/ws/user01/...<br/>Upgrade / Connection / X-Accel-Buffering=no
-    Note over IC: 按 Host 精确匹配独立 Ingress<br/>ws-user01-ingress (ingressClassName=nginx)<br/>proxy-read-timeout=86400, buffering=off
-    IC->>Svc: ClusterIP 转发至 ws-user01-svc:80
-    Note over Svc: kube-proxy 仅转发至通过 ReadinessProbe<br/>的 Endpoints (未 Ready 或 replicas=0 时为空)
-    Svc->>Pod: 转发至容器端口 http (spec.runtime.port / 80 / 8080)
+    Outer->>IC: :32080 (NodePort) Host=ws-user01.bocomcode URI=/ws/user01/...<br/>Upgrade / Connection / X-Accel-Buffering=no
+    Note over IC: 命中唯一静态泛域名 Ingress<br/>*.bocomcode -> workspace-gateway:8080<br/>入口配置不随用户数变化
+    IC->>GW: 转发至 workspace-gateway
+    Note over GW: Host 解析 Workspace<br/>内存路由表选择 Ready 后端<br/>路由表切换不影响已建立长连接
+    GW->>Pod: 转发至 Ready Pod IP:containerPort<br/>(spec.runtime.port / 80 / 8080)
     Pod-->>Browser: 返回页面 / 保持 WebSocket & SSE 长连接
 ```
 
 **入站关键架构细节**：
-- **一空间一 Ingress + 一 Service**：每个 Workspace 拥有 `<ws>-ingress` 与 `<ws>-svc`；`ingress-nginx` 将全集群所有 Ingress 编译为**同一份全局 `nginx.conf`**，任意新建/删除/修改都会触发一次全局 `nginx -s reload`。
-- **`hostNetwork: true`**：`ingress-nginx-controller`（2 副本）直接绑定物理节点 `80`/`443` 端口，`dnsPolicy: ClusterFirstWithHostNet`，外层 Nginx 直接指向 ingress 节点 `:80`。
-- **休眠/停止态保留路由对象**：缩容到 0 时仅删 Pod（Endpoints 变空），`<ws>-svc` 和 `<ws>-ingress` 保持存在，此时访问返回 `502`/`503`。
-- **per-workspace Ingress 核心注解**：`proxy-read-timeout: "86400"`、`proxy-send-timeout: "86400"`、`proxy-buffering: "off"`、`proxy-http-version: "1.1"`、`limit-connections: "200"`、`proxy-next-upstream: "error timeout invalid_header http_502 http_503"`、`proxy-next-upstream-tries: "3"`。
+- **一站点一泛域名 Ingress**：`agent-deploy-system/workspace-unified-wildcard-ingress` 将 `*.bocomcode` 统一转给 `workspace-gateway`；Workspace 增删不再改写入口配置，不触发 ingress-nginx reload。
+- **存量精确 Ingress 优先**：nginx 精确 `server_name` 优先于泛域名，未清理的 `<ws>-ingress` 仍走旧链路；删除后自然切换到网关。
+- **Phase 1 后端发现**：网关监听 Workspace 与 `app=workspace` 的 EndpointSlice，复用 readiness/Terminating 语义；Service 仍由 Operator 创建和维护。
+- **未就绪语义**：Workspace 休眠/停止或启动中时返回 `503`，带 `Retry-After: 3` 与 `X-Gateway-Reason: backend-not-ready`。
+- **网关保护**：按 Workspace 限并发（默认 200）、请求体 100MiB、可选 Pod CIDR 白名单与 Owner 校验；4 副本多活，滚动发布先摘 readiness 再排空连接。
+- **`type: NodePort`（方案 B）**：`ingress-nginx-controller`（2 副本）以 Service NodePort `32080`/`32443` 暴露在全集群每个节点，`dnsPolicy: ClusterFirst`（Pod 网络）；外层 Nginx upstream 写全集群节点 `:32080`（多 server + `max_fails`，见 `dist/outer-nginx/`），副本漂移不断流。
+- **长连接配置**：泛域名 Ingress 保留 `proxy-read/send-timeout: 86400`、`buffering: off`、HTTP/1.1；不再按客户端 IP 做 `limit-connections`，改由网关按 Workspace 限流。
 
 ### 5.2 入站网络生产高频故障排查手册
 
@@ -650,8 +656,8 @@ sequenceDiagram
 | HTTP 状态码 | 谁返回的 | 高概率根因 | 第一排查命令 |
 | :--- | :--- | :--- | :--- |
 | **400** | 外层 Nginx | 缺失 Cookie `oa` 且 Referer 中无 `/bocomwork/ws/<user>` | 浏览器 F12 看 Request Cookie `oa` 与外层 Nginx access log |
-| **404** | `ingress-nginx` | Ingress 尚未创建、`WORKSPACE_DOMAIN` 不匹配、`X-Canary` 路由错集群 | `kubectl -n bocomwork get ingress <ws>-ingress -o wide` |
-| **502 / 503** | `ingress-nginx` | ① Workspace 处于 `Sleeping`/`Stopped`（Endpoints 为空）<br>② Pod 未通过 `ReadinessProbe`<br>③ **外层 Nginx SNAT 聚合导致触发 `limit-connections: "200"`**（Nginx 限流返 503） | `kubectl -n bocomwork get ep <ws>-svc`<br>`kubectl -n ingress-nginx logs -l app.kubernetes.io/component=controller --tail=100 \| grep -E "limiting connections\|<ws>"` |
+| **404** | `workspace-gateway` | Workspace 不存在或 Host 不是 Workspace 域名 | `kubectl -n bocomwork get ws <ws>`；网关指标看 `reason="route-not-found"` |
+| **502 / 503** | `workspace-gateway` | ① Workspace 休眠/停止/启动中（`backend-not-ready`）<br>② Pod 未通过 Readiness<br>③ 上游连接失败（`upstream-error`）或单 Workspace 超并发（`ws-conn-limit`） | `kubectl -n agent-deploy-system logs deploy/workspace-gateway --tail=100`<br>`kubectl -n bocomwork get pod -l workspace=<ws>` |
 | **504** | `ingress-nginx` 或外层 Nginx | 后端连接超过 `proxy-connect-timeout: 10s`，或 API 同步轮询超 `90s` | `kubectl -n bocomwork describe pod -l workspace=<ws>` |
 
 #### 故障 N1：大规模新建 Workspace 失败，报错 `validate.nginx.ingress.kubernetes.io: context deadline exceeded` 或 `ingress-nginx` OOM
@@ -671,14 +677,16 @@ sequenceDiagram
   # 3. 查 reload 频率与 webhook 报错
   kubectl -n ingress-nginx logs -l app.kubernetes.io/component=controller --since=10m | grep -iE "reloading|error|webhook|oom" | tail -n 50
   ```
-- **中期/长期治本方向**：短期可扩容 `ingress-nginx` 副本与内存、配置 `worker-shutdown-timeout` 限制老 Worker 存活时间；长期落地 `docs/design/scale_50k_plan.md` 任务包 B（统一动态网关，彻底废除单 Workspace 独立 Ingress）。
+- **治本方案（已落地）**：`workspace-gateway` + 静态泛域名 Ingress；新 Workspace 不再创建独立 Ingress。若生产仍出现本故障，说明存量精确 Ingress 未清理完或回滚过配置，按
+  `docs/runbooks/releases/v1.0.46-production-runbook.md` 分批执行 `workspace-gateway-cleanup --delete`。
 
 #### 故障 N2：WebSocket / SSE 长连接频繁中断
 - **常见根因**：
-  1. 集群频繁增删 Workspace 引发 `ingress-nginx` 持续 reload 踢掉旧 Worker。
+  1. 存量精确 Ingress 仍在被频繁增删/修改，或清理存量 Ingress 引发 reload。
   2. 外层 Nginx 漏配 `Upgrade`/`Connection`、`proxy_buffering off`、`X-Accel-Buffering: no`。
-  3. 外层 Nginx 存在配置瑕疵（如重复 `location` 导致 reload 失败）或单节点 upstream（`12.244.109.70:80` / `12.244.142.251:80`）节点故障。
+  3. 外层 Nginx 存在配置瑕疵（如重复 `location` 导致 reload 失败；旧配置曾有该问题，新配置 `dist/outer-nginx/` 已修复）或多节点 upstream 中**全部节点**同时不可达（如安全组误收 `:32080`）。
   4. Agent 出站访问外部 SSE/流式模型接口空闲超过 Envoy `stream_idle_timeout: 300s`。
+  5. `workspace-gateway` 副本不足或路由表未同步；先用 `kubectl -n agent-deploy-system get pods -l app.kubernetes.io/name=workspace-gateway` 与 `/readyz` 判断。
 
 ---
 
@@ -998,7 +1006,7 @@ kubectl -n default logs $CSI_POD -c driver-registrar --tail=50
 flowchart LR
     T1["T1: Pod 创建\ncreationTimestamp"] -->|"阶段 A (K8s 与存储面)\n1. Scheduler 调度 (资源/Kata)\n2. 容器镜像检查 (IfNotPresent)\n3. OSS Attach -> 建 FUSE Pod -> NodePublish\n4. InitContainers 执行"| T2["T2: 主容器启动\ncontainer.startedAt"]
     T2 -->|"阶段 B (应用与探针面)\n1. entrypoint / move.sh 初始化\n2. postStartScript 异步执行\n3. StartupProbe (~60s 窗口)\n4. ReadinessProbe 首次通过"| T3["T3: Pod Ready\n加入 Service Endpoints"]
-    T3 -->|"阶段 C (网关路由面)\n1. ingress-nginx 刷新/生效\n2. api-server Ingress Probe 通过"| T4["T4: API 返回 200\n用户可访问"]
+    T3 -->|"阶段 C (网关路由面)\n1. EndpointSlice Ready 并同步到 workspace-gateway 路由表\n2. api-server 入口探活通过"| T4["T4: API 返回 200\n用户可访问"]
 
     style T1 fill:#f9e0a2,stroke:#b8860b
     style T2 fill:#a9d5f5,stroke:#1f6fb2
@@ -1137,9 +1145,11 @@ kubectl -n ack-csi-fuse get pods -o wide | grep -E "NAME|${WS}"
 kubectl get volumeattachment | grep ${WS}-pv
 kubectl get csidriver ossplugin.csi.alibabacloud.com -o yaml
 
-# ==================== 5. 入站网关 Ingress-Nginx ====================
+# ==================== 5. 入站链路 ingress-nginx + workspace-gateway ====================
 kubectl -n ingress-nginx get deploy,pods -o wide
 kubectl -n ingress-nginx top pods
 kubectl get ingress -A --no-headers | wc -l
 kubectl -n ingress-nginx logs -l app.kubernetes.io/component=controller --since=10m --tail=100 | grep -iE "error|warn|limiting|reloading"
+kubectl -n agent-deploy-system get deploy,pods -l app.kubernetes.io/name=workspace-gateway -o wide
+kubectl -n agent-deploy-system logs deploy/workspace-gateway --since=10m --tail=100
 ```
