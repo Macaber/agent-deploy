@@ -130,6 +130,10 @@ func main() {
 	flag.StringVar(&unifiedGatewayNamespaces, "unified-gateway-namespaces", os.Getenv("UNIFIED_GATEWAY_NAMESPACES"),
 		"Comma-separated namespaces the ingress switch applies to. Empty means every namespace. "+
 			"Workspaces annotated with ai.example.com/unified-gateway=true are always skipped.")
+	var deleteDeploymentOnSleep bool
+	flag.BoolVar(&deleteDeploymentOnSleep, "delete-deployment-on-sleep", envBool("DELETE_DEPLOYMENT_ON_SLEEP"),
+		"Delete <ws>-deploy when a Workspace is Sleeping or Stopped (recreates on wakeup) to avoid retaining "+
+			"0-replica Deployments/ReplicaSets. Defaults to the DELETE_DEPLOYMENT_ON_SLEEP environment variable.")
 	opts := zap.Options{
 		Development: false,
 	}
@@ -155,6 +159,9 @@ func main() {
 			scope = strings.Join(slices.Sorted(maps.Keys(unifiedGatewayNS)), ",")
 		}
 		setupLog.Info("Per-Workspace Ingress disabled: workspace-gateway serves these Workspaces", "namespaces", scope)
+	}
+	if deleteDeploymentOnSleep {
+		setupLog.Info("Delete-deployment-on-sleep enabled: sleeping/stopped Workspaces will recycle their Deployments")
 	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
@@ -286,6 +293,7 @@ func main() {
 		ReconciliationTimeout:       reconcileTimeout,
 		DisablePerWorkspaceIngress:  disablePerWorkspaceIngress,
 		UnifiedGatewayNamespaces:    unifiedGatewayNS,
+		DeleteDeploymentOnSleep:     deleteDeploymentOnSleep,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "workspace")
 		os.Exit(1)
