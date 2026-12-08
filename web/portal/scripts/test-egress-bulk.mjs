@@ -12,4 +12,9 @@ for(const input of ['', 'a.example 0', 'a.example 65536', 'a.example 1.5', 'a.ex
 assert.throws(()=>parseBulk('ips','192.0.2.1/32 SCTP 80'));
 assert.throws(()=>parseBulk('services','DNS ns app=a,app=b UDP 53'));
 assert.throws(()=>parseBulk('domains','a.example 443\nb.example nope'),/第 2 行/);
+const url=parseBulk('httpURLs','12.244.130.39\t80\tExact\t/v1/chat/completions\tPOST,put\r\nMODEL.INTERNAL.BOCOM.COM 8080 prefix /api all');
+assert.deepEqual(url,[{host:'12.244.130.39',port:80,matchType:'exact',path:'/v1/chat/completions',methods:'POST,PUT'},{host:'model.internal.bocom.com',port:8080,matchType:'prefix',path:'/api',methods:''}]);
+assert.equal(formatBulk('httpURLs',url),'12.244.130.39\t80\texact\t/v1/chat/completions\tPOST,PUT\nmodel.internal.bocom.com\t8080\tprefix\t/api\t*');
+assert.deepEqual(parseBulk('httpURLs',formatBulk('httpURLs',url)),url);
+for(const input of ['h.example 80 regex /a GET','h.example 80 exact a GET','h.example 80 exact /a CONNECT','h.example 80 exact /a FETCH','h.example 80 exact /a GET extra','h.example 80 exact /a']) assert.throws(()=>parseBulk('httpURLs',input));
 console.log('Bulk parsing tests passed');

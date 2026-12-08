@@ -3,6 +3,7 @@ package egress
 import (
 	"encoding/json"
 	"net/netip"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -323,5 +324,137 @@ func TestIPRouteAuthorizationAndRemoval(t *testing.T) {
 		if allowed(Config{}, tc.method, tc.authority) {
 			t.Fatal("removed rule still authorized")
 		}
+	}
+}
+
+type routeSnapshot struct {
+	Resources []struct {
+		Hosts []struct {
+			Name    string           `json:"name"`
+			Domains []string         `json:"domains"`
+			Routes  []map[string]any `json:"routes"`
+		} `json:"virtual_hosts"`
+	} `json:"resources"`
+}
+
+func snapshotRoutes(t *testing.T, c Config) (routeSnapshot, []byte) {
+	t.Helper()
+	b, err := c.Routes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s routeSnapshot
+	if err := json.Unmarshal(b, &s); err != nil {
+		t.Fatal(err)
+	}
+	return s, b
+}
+
+func TestHTTPURLHostsAreGroupedSortedAndLocallyDenied(t *testing.T) {
+	c := Config{Domains: []Domain{{Host: "model.example.com", Port: 443}}, HTTPURLs: []HTTPURL{
+		{Host: "12.244.130.39", Port: 80, Path: "/v1/models", MatchType: "prefix", Methods: []string{"GET"}},
+		{Host: "b.internal.bocom.com", Port: 8080, Path: "/", MatchType: "prefix"},
+		{Host: "12.244.130.39", Port: 80, Path: "/v1/chat/completions", MatchType: "exact", Methods: []string{"POST"}},
+		{Host: "a.internal.bocom.com", Port: 8080, Path: "/v1/x/y", MatchType: "prefix", Methods: []string{"POST", "GET"}},
+		{Host: "a.internal.bocom.com", Port: 8080, Path: "/v1/x", MatchType: "prefix"},
+	}}
+	s, first := snapshotRoutes(t, c)
+	hosts := s.Resources[0].Hosts
+	if len(hosts) != 5 {
+		t.Fatalf("expected allow + 3 http_url hosts + deny, got %d", len(hosts))
+	}
+	if hosts[0].Name != "allow_0" || hosts[4].Name != "deny" {
+		t.Fatalf("unexpected host order: %s", first)
+	}
+	if n := strings.Count(string(first), "http_url_"); n != 3 {
+		t.Fatalf("httpURL rules were not merged per (host, port): %d hosts", n)
+	}
+	ip := hosts[1]
+	if ip.Name != "http_url_0" || strings.Join(ip.Domains, ",") != "12.244.130.39:80,12.244.130.39" {
+		t.Fatalf("port-80 host must also match the bare name: %+v", ip)
+	}
+	if len(ip.Routes) != 4 {
+		t.Fatalf("expected exact + prefix + 2 denials, got %d", len(ip.Routes))
+	}
+	m := ip.Routes[0]["match"].(map[string]any)
+	if m["path"] != "/v1/chat/completions" || ip.Routes[0]["route"].(map[string]any)["cluster"] != "forward" {
+		t.Fatalf("exact rule must sort first: %v", ip.Routes[0])
+	}
+	if h := m["headers"].([]any)[0].(map[string]any); h["name"] != ":method" || h["string_match"].(map[string]any)["exact"] != "POST" {
+		t.Fatalf("method match missing: %v", m)
+	}
+	if m := ip.Routes[1]["match"].(map[string]any); m["path_separated_prefix"] != "/v1/models" {
+		t.Fatalf("prefix rule must use path_separated_prefix: %v", m)
+	}
+	for i, key := range []string{"connect_matcher", "prefix"} {
+		last := ip.Routes[2+i]
+		if last["route"] != nil || last["match"].(map[string]any)[key] == nil || last["direct_response"].(map[string]any)["status"] != float64(403) {
+			t.Fatalf("trailing %s denial missing: %v", key, last)
+		}
+	}
+	a := hosts[2]
+	if a.Name != "http_url_1" || strings.Join(a.Domains, ",") != "a.internal.bocom.com:8080" {
+		t.Fatalf("non-80 host must not match the bare name: %+v", a)
+	}
+	if len(a.Routes) != 5 {
+		t.Fatalf("expected 2 method routes + 1 any-method route + 2 denials, got %d", len(a.Routes))
+	}
+	if a.Routes[0]["match"].(map[string]any)["path_separated_prefix"] != "/v1/x/y" || a.Routes[1]["match"].(map[string]any)["path_separated_prefix"] != "/v1/x/y" || a.Routes[2]["match"].(map[string]any)["path_separated_prefix"] != "/v1/x" {
+		t.Fatal("longer prefixes must sort first")
+	}
+	for i, method := range []string{"GET", "POST"} {
+		if h := a.Routes[i]["match"].(map[string]any)["headers"].([]any)[0].(map[string]any); h["string_match"].(map[string]any)["exact"] != method {
+			t.Fatalf("methods must expand to one route each, in sorted order: %v", a.Routes[i])
+		}
+	}
+	if h := a.Routes[2]["match"].(map[string]any)["headers"].([]any)[0].(map[string]any); h["string_match"].(map[string]any)["exact"] != "CONNECT" || h["invert_match"] != true {
+		t.Fatalf("empty methods must allow everything except CONNECT: %v", h)
+	}
+	if h := hosts[3]; h.Name != "http_url_2" || h.Routes[0]["match"].(map[string]any)["prefix"] != "/" {
+		t.Fatalf("prefix / must use a plain prefix match: %+v", h)
+	}
+	if i, j := strings.Index(string(first), `"http_url_0"`), strings.Index(string(first), `"deny"`); i < 0 || j < i || strings.Contains(string(first)[i:j], "safe_regex") {
+		t.Fatal("httpURL hosts must not use regex matching")
+	}
+	for i, j := range []int{4, 3, 2, 1, 0} {
+		c.HTTPURLs[i] = []HTTPURL{
+			{Host: "12.244.130.39", Port: 80, Path: "/v1/models", MatchType: "prefix", Methods: []string{"GET"}},
+			{Host: "b.internal.bocom.com", Port: 8080, Path: "/", MatchType: "prefix"},
+			{Host: "12.244.130.39", Port: 80, Path: "/v1/chat/completions", MatchType: "exact", Methods: []string{"POST"}},
+			{Host: "a.internal.bocom.com", Port: 8080, Path: "/v1/x/y", MatchType: "prefix", Methods: []string{"POST", "GET"}},
+			{Host: "a.internal.bocom.com", Port: 8080, Path: "/v1/x", MatchType: "prefix"},
+		}[j]
+	}
+	s2, _ := snapshotRoutes(t, c)
+	if !reflect.DeepEqual(s.Resources[0].Hosts, s2.Resources[0].Hosts) {
+		t.Fatal("virtual host order depends on input order")
+	}
+}
+
+func TestBootstrapNormalizesAndRejectsEscapedSlashes(t *testing.T) {
+	b, err := Bootstrap("node", "/var/lib/envoy/routes.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var boot struct {
+		Static struct {
+			Listeners []struct {
+				FilterChains []struct {
+					Filters []struct {
+						Typed map[string]any `json:"typed_config"`
+					} `json:"filters"`
+				} `json:"filter_chains"`
+			} `json:"listeners"`
+		} `json:"static_resources"`
+	}
+	if err := json.Unmarshal(b, &boot); err != nil {
+		t.Fatal(err)
+	}
+	hcm := boot.Static.Listeners[0].FilterChains[0].Filters[0].Typed
+	if hcm["normalize_path"] != true || hcm["merge_slashes"] != true || hcm["path_with_escaped_slashes_action"] != "REJECT_REQUEST" {
+		t.Fatalf("path hardening missing from the connection manager: %v", hcm)
+	}
+	if hcm["http_protocol_options"].(map[string]any)["allow_absolute_url"] != true {
+		t.Fatal("absolute-form proxy requests must stay allowed")
 	}
 }

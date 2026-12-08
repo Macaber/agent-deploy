@@ -102,7 +102,7 @@ const MODE_ICONS: Record<Mode, typeof ShieldCheck> = {
   unrestricted: Globe,
 };
 
-type Config = Record<'ips' | 'domains' | 'services', Row[]> & { mode?: Mode };
+type Config = Record<'ips' | 'domains' | 'services' | 'httpURLs', Row[]> & { mode?: Mode };
 
 const GROUPS: Array<{
   key: BulkGroup;
@@ -132,6 +132,14 @@ const GROUPS: Array<{
     fields: ['name', 'namespace', 'podSelector', 'protocol', 'port'],
     initial: { name: '', namespace: '', podSelector: '', protocol: 'UDP', port: 53 },
   },
+  {
+    key: 'httpURLs',
+    title: 'HTTP 接口白名单（按 URL 放行）',
+    description:
+      '仅适用于明文 HTTP 接口（强制经代理放行，不支持 HTTPS 及直连绕过）；目标不可与上方 IP / 域名规则重复',
+    fields: ['host', 'port', 'matchType', 'path', 'methods'],
+    initial: { host: '', port: 80, matchType: 'prefix', path: '/', methods: 'GET,POST' },
+  },
 ];
 
 const LABELS: Record<string, string> = {
@@ -142,6 +150,9 @@ const LABELS: Record<string, string> = {
   name: '服务名称 / 用途',
   namespace: '命名空间',
   podSelector: 'Pod 标签 (key=value，逗号分隔)',
+  matchType: '匹配方式 (exact / prefix)',
+  path: 'URL 路径 (如 /v1/chat)',
+  methods: 'HTTP 方法 (逗号分隔，留空不限)',
 };
 
 async function request(init?: RequestInit) {
@@ -166,18 +177,24 @@ export function EgressView() {
   const askConfirm = useApp((s) => s.askConfirm);
   const pushToast = useApp((s) => s.pushToast);
 
-  const [bulk, setBulk] = useState<Record<BulkGroup, string>>({ ips: '', domains: '', services: '' });
+  const [bulk, setBulk] = useState<Record<BulkGroup, string>>({
+    ips: '',
+    domains: '',
+    services: '',
+    httpURLs: '',
+  });
   const [openBulk, setOpenBulk] = useState<Record<BulkGroup, boolean>>({
     ips: false,
     domains: false,
     services: false,
+    httpURLs: false,
   });
   const [bulkMessage, setBulkMessage] = useState('');
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [statusError, setStatusError] = useState('');
 
   // Config state
-  const [config, setConfig] = useState<Config>({ ips: [], domains: [], services: [] });
+  const [config, setConfig] = useState<Config>({ ips: [], domains: [], services: [], httpURLs: [] });
   const [version, setVersion] = useState('');
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -244,6 +261,10 @@ export function EgressView() {
             .map(([k, v]) => `${k}=${v}`)
             .join(','),
         })),
+        httpURLs: (c.httpURLs || []).map((r) => ({
+          ...r,
+          methods: ((r.methods as unknown as string[]) || []).join(','),
+        })),
       });
       setVersion(d.resourceVersion);
       setDirty(d.state === 'unconfigured');
@@ -279,11 +300,20 @@ export function EgressView() {
         }
         return { ...r, podSelector: selector };
       });
+      const httpURLs = config.httpURLs.map((r) => {
+        const methods = String(r.methods ?? '')
+          .split(',')
+          .map((m) => m.trim().toUpperCase())
+          .filter(Boolean);
+        if (methods.some((m) => !['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'].includes(m)))
+          throw new Error('HTTP 方法须为 GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS，逗号分隔');
+        return { ...r, methods };
+      });
 
       await request({
         method: 'PUT',
         body: JSON.stringify({
-          config: { ...config, services, mode: targetMode || config.mode },
+          config: { ...config, services, httpURLs, mode: targetMode || config.mode },
           resourceVersion: version,
           confirmModeChange: isModeChange,
         }),
@@ -334,8 +364,8 @@ export function EgressView() {
   function appendBulk(group: BulkGroup) {
     try {
       const rows = parseBulk(group, bulk[group]);
-      if (config.ips.length + config.domains.length + config.services.length + rows.length > 1000) {
-        throw new Error('三类规则合计最多 1000 条');
+      if (config.ips.length + config.domains.length + config.services.length + config.httpURLs.length + rows.length > 1000) {
+        throw new Error('四类规则合计最多 1000 条');
       }
       const seen = new Set(config[group].map((r) => formatBulk(group, [r])));
       for (const row of rows) {
@@ -661,7 +691,9 @@ export function EgressView() {
                           ? '192.0.2.1/32 TCP 443\n10.0.0.0/8 TCP 80'
                           : g.key === 'domains'
                             ? 'api.github.com 443\nregistry.npmjs.org 443'
-                            : 'CoreDNS kube-system k8s-app=kube-dns UDP 53'
+                            : g.key === 'httpURLs'
+                              ? '12.244.130.39 80 exact /v1/chat/completions POST\n12.244.130.39 80 prefix /v1/models GET'
+                              : 'CoreDNS kube-system k8s-app=kube-dns UDP 53'
                       }
                     />
                     <div className="flex flex-wrap items-center gap-2">

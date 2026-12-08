@@ -3,7 +3,9 @@ export const bulkFields = {
  ips: ['cidr', 'protocol', 'port'],
  domains: ['host', 'port'],
  services: ['name', 'namespace', 'podSelector', 'protocol', 'port'],
+ httpURLs: ['host', 'port', 'matchType', 'path', 'methods'],
 } as const;
+export const httpMethods = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'];
 export type BulkGroup = keyof typeof bulkFields;
 export function parseBulk(group: BulkGroup, text: string): BulkRow[] {
  const result: BulkRow[] = [];
@@ -20,7 +22,21 @@ export function parseBulk(group: BulkGroup, text: string): BulkRow[] {
    row.protocol = String(row.protocol).toUpperCase();
    if (!['TCP', 'UDP'].includes(row.protocol)) throw new Error(`第 ${index + 1} 行：协议须为 TCP 或 UDP`);
   }
-  if (group === 'domains') row.host = String(row.host).toLowerCase();
+  if (group === 'domains' || group === 'httpURLs') row.host = String(row.host).toLowerCase();
+  if (group === 'httpURLs') {
+   row.matchType = String(row.matchType).toLowerCase();
+   if (!['exact', 'prefix'].includes(String(row.matchType))) throw new Error(`第 ${index + 1} 行：匹配方式须为 exact 或 prefix`);
+   if (!String(row.path).startsWith('/')) throw new Error(`第 ${index + 1} 行：路径须以 / 开头`);
+   const raw = String(row.methods).trim();
+   if (raw === '*' || raw.toUpperCase() === 'ALL') {
+    row.methods = '';
+   } else {
+    const methods = raw.split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+    if (!methods.length || methods.some(m => !httpMethods.includes(m)))
+     throw new Error(`第 ${index + 1} 行：HTTP 方法须为 GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS（逗号分隔），不限方法请填 *`);
+    row.methods = methods.join(',');
+   }
+  }
   if (group === 'services') {
    const keys = new Set<string>();
    for (const pair of String(row.podSelector).split(',')) {
@@ -36,5 +52,5 @@ export function parseBulk(group: BulkGroup, text: string): BulkRow[] {
  return result;
 }
 export function formatBulk(group: BulkGroup, rows: BulkRow[]): string {
- return rows.map(row => bulkFields[group].map(field => String(row[field] ?? '')).join('\t')).join('\n');
+ return rows.map(row => bulkFields[group].map(field => group === 'httpURLs' && field === 'methods' && !String(row[field] ?? '') ? '*' : String(row[field] ?? '')).join('\t')).join('\n');
 }

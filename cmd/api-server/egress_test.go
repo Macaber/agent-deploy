@@ -226,3 +226,75 @@ func TestEgressPUTRejectsUnmigratableAllowlistAndProtectedDirectRules(t *testing
 		t.Fatalf("empty inventory accepted for allowlist: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestEgressPUTHTTPURLRules(t *testing.T) {
+	previous := authEnabled
+	authEnabled = false
+	t.Cleanup(func() { authEnabled = previous })
+	t.Setenv("EGRESS_CONFIG_NAMESPACE", "test")
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	k := fake.NewClientBuilder().WithScheme(scheme).Build()
+	put := func(c egress.Config) *httptest.ResponseRecorder {
+		_, version, _ := egress.Read(context.Background(), k, "test")
+		body, err := json.Marshal(egressDocument{Config: c, ConfirmModeChange: true, ResourceVersion: version})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		egressConfigHandler(k)(w, httptest.NewRequest(http.MethodPut, "/api/egress/config", bytes.NewReader(body)))
+		return w
+	}
+	valid := []egress.HTTPURL{
+		{Host: "12.244.130.39", Port: 80, Path: "/v1/chat/completions", MatchType: "exact", Methods: []string{"POST"}},
+		{Host: "12.244.130.39", Port: 80, Path: "/v1/models", MatchType: "prefix", Methods: []string{"GET"}},
+		{Host: "model.internal.bocom.com", Port: 8080, Path: "/", MatchType: "prefix"},
+	}
+	// Without the boundary ConfigMap the inventory precheck is skipped with a warning, exactly like direct rules.
+	w := put(egress.Config{Mode: egress.ModeLegacy, HTTPURLs: valid})
+	if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), "inventory unavailable") {
+		t.Fatalf("legacy httpURLs save blocked or missing warning: %d %s", w.Code, w.Body.String())
+	}
+	saved, _, err := egress.Read(context.Background(), k, "test")
+	if err != nil || len(saved.HTTPURLs) != 3 || saved.HTTPURLs[0].Path != "/v1/chat/completions" {
+		t.Fatalf("httpURLs not round-tripped: %v %+v", err, saved.HTTPURLs)
+	}
+	for i, bad := range []egress.HTTPURL{
+		{Host: "12.244.130.39", Port: 80, Path: "/v1/../admin", MatchType: "prefix"},
+		{Host: "12.244.130.39", Port: 80, Path: "/v1//models", MatchType: "prefix"},
+		{Host: "12.244.130.39", Port: 80, Path: "/v1/models?x=1", MatchType: "prefix"},
+		{Host: "12.244.130.39", Port: 80, Path: "/v1/models%2f", MatchType: "prefix"},
+		{Host: "12.244.130.39", Port: 80, Path: "/v1/models/", MatchType: "prefix"},
+		{Host: "12.244.130.39", Port: 80, Path: "/v1/models", MatchType: "prefix", Methods: []string{"CONNECT"}},
+		{Host: "012.244.130.39", Port: 80, Path: "/v1", MatchType: "prefix"},
+	} {
+		if w := put(egress.Config{Mode: egress.ModeLegacy, HTTPURLs: []egress.HTTPURL{bad}}); w.Code != http.StatusBadRequest {
+			t.Fatalf("invalid httpURL %d accepted: %d %s", i, w.Code, w.Body.String())
+		}
+	}
+	conflicts := []egress.Config{
+		{Mode: egress.ModeLegacy, Domains: []egress.Domain{{Host: "model.internal.bocom.com", Port: 8080}}, HTTPURLs: []egress.HTTPURL{valid[2]}},
+		{Mode: egress.ModeLegacy, IPs: []egress.IP{{CIDR: "12.244.130.0/24", Protocol: "TCP", Port: 80}}, HTTPURLs: []egress.HTTPURL{valid[1]}},
+	}
+	for i, c := range conflicts {
+		if w := put(c); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "conflicts with") {
+			t.Fatalf("conflict %d accepted: %d %s", i, w.Code, w.Body.String())
+		}
+	}
+	boundary := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: egress.BoundaryConfigMapName, Namespace: "test"}, Data: map[string]string{egress.BoundaryProtectedKey: "10.243.0.0/16, 10.244.0.0/16"}}
+	if err := k.Create(context.Background(), boundary); err != nil {
+		t.Fatal(err)
+	}
+	protected := []egress.HTTPURL{{Host: "10.243.0.10", Port: 80, Path: "/", MatchType: "prefix"}}
+	if w := put(egress.Config{Mode: egress.ModeLegacy, HTTPURLs: protected}); w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "httpURL rule 10.243.0.10 targets protected addresses") {
+		t.Fatalf("protected httpURL host accepted: %d %s", w.Code, w.Body.String())
+	}
+	if w := put(egress.Config{Mode: egress.ModeLegacy, HTTPURLs: valid}); w.Code != http.StatusAccepted || strings.Contains(w.Body.String(), "warning") {
+		t.Fatalf("valid httpURLs rejected or warned: %d %s", w.Code, w.Body.String())
+	}
+	if w := put(egress.Config{Mode: egress.ModeAllowlist, HTTPURLs: valid, Services: dnsServices}); w.Code != http.StatusAccepted {
+		t.Fatalf("allowlist with httpURLs rejected: %d %s", w.Code, w.Body.String())
+	}
+}

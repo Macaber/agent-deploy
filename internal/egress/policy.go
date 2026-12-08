@@ -43,6 +43,9 @@ func (c Config) WorkspacePolicy(namespace, proxyNamespace string, protected []st
 		}
 		rules = append(rules, networkingv1.NetworkPolicyEgressRule{To: []networkingv1.NetworkPolicyPeer{{IPBlock: block}}, Ports: port(r.Protocol, r.Port)})
 	}
+	if err := httpURLHostsProtected(c.HTTPURLs, excluded); err != nil {
+		return nil, err
+	}
 	services := append(c.Services[:len(c.Services):len(c.Services)], inherited...)
 	seenServices := map[string]bool{}
 	for _, r := range services {
@@ -61,10 +64,11 @@ func (c Config) WorkspacePolicy(namespace, proxyNamespace string, protected []st
 
 // CheckProtected is the save-time twin of the policy builder's direct-rule
 // gate: the API rejects what the Operator would refuse to apply. A config
-// without direct rules needs no inventory; one with direct rules and an empty
-// inventory is an error because allowlist must never run without it.
+// without direct rules or IPv4 httpURL hosts needs no inventory; one with
+// either and an empty inventory is an error because allowlist must never run
+// without it.
 func (c Config) CheckProtected(protected []string) error {
-	if len(c.IPs) == 0 {
+	if len(c.IPs) == 0 && !hasIPv4HTTPURL(c.HTTPURLs) {
 		return nil
 	}
 	excluded, err := parseProtected(protected)
@@ -75,6 +79,34 @@ func (c Config) CheckProtected(protected []string) error {
 		allowed, _ := netip.ParsePrefix(r.CIDR)
 		if _, err := directBlock(allowed, excluded, r.CIDR); err != nil {
 			return err
+		}
+	}
+	return httpURLHostsProtected(c.HTTPURLs, excluded)
+}
+
+// hasIPv4HTTPURL reports whether any httpURL rule targets an IPv4 literal, the
+// only kind of httpURL host the protected inventory can apply to.
+func hasIPv4HTTPURL(urls []HTTPURL) bool {
+	for _, r := range urls {
+		if addr, err := netip.ParseAddr(r.Host); err == nil && addr.Is4() {
+			return true
+		}
+	}
+	return false
+}
+
+// httpURLHostsProtected applies the direct-rule gate to the IPv4 hosts of
+// httpURL rules. The proxy would drop such traffic in the data plane anyway
+// (egress-guard), so refusing at save time avoids an unexplained 503. It never
+// yields a NetworkPolicy rule: the traffic has to traverse the proxy.
+func httpURLHostsProtected(urls []HTTPURL, excluded []netip.Prefix) error {
+	for _, r := range urls {
+		addr, err := netip.ParseAddr(r.Host)
+		if err != nil || !addr.Is4() {
+			continue
+		}
+		if _, err := directBlock(netip.PrefixFrom(addr, 32), excluded, r.Host); err != nil {
+			return fmt.Errorf("httpURL rule %s targets protected addresses", r.Host)
 		}
 	}
 	return nil

@@ -114,3 +114,40 @@ func TestPolicyInheritsBaseServices(t *testing.T) {
 		t.Fatalf("duplicate inherited rule: %d rules", len(p.Spec.Egress))
 	}
 }
+
+func TestHTTPURLRulesNeverYieldNetworkPolicyRules(t *testing.T) {
+	c := Config{Services: []Service{{Name: "dns", Namespace: "kube-system", PodSelector: map[string]string{"k8s-app": "kube-dns"}, Protocol: "UDP", Port: 53}}, HTTPURLs: []HTTPURL{
+		{Host: "12.244.130.39", Port: 80, Path: "/v1/chat/completions", MatchType: "exact", Methods: []string{"POST"}},
+		{Host: "model.internal.bocom.com", Port: 8080, Path: "/api", MatchType: "prefix"},
+	}}
+	p, err := c.WorkspacePolicy("work", "proxy", []string{"10.0.0.0/8"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Spec.Egress) != 2 {
+		t.Fatalf("httpURLs must only leave the proxy + DNS rules, got %d", len(p.Spec.Egress))
+	}
+	for _, rule := range p.Spec.Egress {
+		for _, to := range rule.To {
+			if to.IPBlock != nil {
+				t.Fatalf("httpURLs produced a direct IPBlock rule: %+v", to.IPBlock)
+			}
+		}
+	}
+	if _, err := c.WorkspacePolicy("work", "proxy", []string{"12.244.130.0/24"}, nil); err == nil || !strings.Contains(err.Error(), "httpURL rule 12.244.130.39 targets protected addresses") {
+		t.Fatalf("protected httpURL host accepted by the policy builder: %v", err)
+	}
+	if err := c.CheckProtected([]string{"10.0.0.0/8"}); err != nil {
+		t.Fatal("unprotected httpURL host rejected", err)
+	}
+	if err := c.CheckProtected(nil); err == nil {
+		t.Fatal("IPv4 httpURL host without inventory accepted")
+	}
+	if err := c.CheckProtected([]string{"12.244.130.0/24"}); err == nil || !strings.Contains(err.Error(), "httpURL rule 12.244.130.39 targets protected addresses") {
+		t.Fatalf("protected httpURL host accepted by the precheck: %v", err)
+	}
+	nameOnly := Config{HTTPURLs: []HTTPURL{{Host: "model.internal.bocom.com", Port: 8080, Path: "/api", MatchType: "prefix"}}}
+	if err := nameOnly.CheckProtected(nil); err != nil {
+		t.Fatalf("domain-only httpURLs must not require the inventory: %v", err)
+	}
+}
