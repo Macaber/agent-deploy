@@ -94,6 +94,10 @@ const (
 	// maxIdleTimeoutJitter spreads concurrent IdleTimeout expirations across a
 	// deterministic 0..30s window per Workspace to avoid thundering-herd scale-downs.
 	maxIdleTimeoutJitter = 30 * time.Second
+
+	// terminatingDeployRequeueDelay is the short backoff used when waking a Workspace
+	// whose previous Deployment is still terminating (Task C1).
+	terminatingDeployRequeueDelay = 2 * time.Second
 )
 
 // WorkspaceReconciler reconciles a Workspace object
@@ -131,6 +135,10 @@ type WorkspaceReconciler struct {
 	// UnifiedGatewayNamespaces limits the switch above to these namespaces. An
 	// empty set means every namespace once the switch is enabled.
 	UnifiedGatewayNamespaces map[string]struct{}
+	// DeleteDeploymentOnSleep deletes <ws>-deploy instead of scaling it to 0 when
+	// a Workspace becomes Sleeping or Stopped (Task C1), letting K8s GC reclaim the
+	// Deployment and its ReplicaSet. Recreated on wakeup. Defaults to false.
+	DeleteDeploymentOnSleep bool
 	// backfillStartedAtOnce ensures historical Workspaces missing StartedAt are backfilled only once on startup.
 	backfillStartedAtOnce sync.Once
 	// migrationCleanupDone caches namespaces whose legacy-egress cleanup has
@@ -382,12 +390,15 @@ func (r *WorkspaceReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 	pvcName := pvc.Name
 
 	deployStart := time.Now()
-	deployName, reconciledReplicas, specHashHit, err := r.reconcileDeploymentWithHit(ctx, ws, pvcName, pvc)
+	deployRes, err := r.reconcileDeploymentWithHit(ctx, ws, pvcName, pvc)
 	observeReconcileStage(reconcileStageDeployment, deployStart, err)
 	if err != nil {
 		log.Error(err, "Failed to reconcile Deployment")
 		return ctrl.Result{}, reconcilePathFull, err
 	}
+	deployName := deployRes.name
+	reconciledReplicas := deployRes.replicas
+	specHashHit := deployRes.specHashHit
 	reconcilePath := reconcilePathFull
 	if specHashHit {
 		reconcilePath = reconcilePathSteady
@@ -434,53 +445,58 @@ func (r *WorkspaceReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 	// Check underlying Deployment/Pod status to update phase
 	var selectedPodStartTime *metav1.Time
 	deploy := &appsv1.Deployment{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: ws.Namespace, Name: deployName}, deploy); err == nil {
+	deployErr := r.Get(ctx, client.ObjectKey{Namespace: ws.Namespace, Name: deployName}, deploy)
+	if deployErr == nil {
 		// Migration progress: the UID the Pod template runs as (0 = image/root user).
 		observedUID := observedDeploymentRunAsUser(deploy)
 		ws.Status.RunAsUser = &observedUID
-		if ws.Spec.Stopped {
-			ws.Status.Phase = aiv1alpha1.WorkspaceStopped
-			ws.Status.PodName = ""
-		} else {
-			if reconciledReplicas == 0 {
-				ws.Status.Phase = aiv1alpha1.WorkspaceSleeping
-				ws.Status.PodName = ""
-			} else if deploy.Status.ReadyReplicas > 0 {
-				ws.Status.Phase = aiv1alpha1.WorkspaceRunning
+	} else if deployRes.observedRunAsUser != nil {
+		ws.Status.RunAsUser = deployRes.observedRunAsUser
+	}
 
-				// Find pod name to update status using field indexer (O(1)) with fallback
-				podList := &corev1.PodList{}
-				opts := []client.ListOption{
-					client.InNamespace(ws.Namespace),
-					client.MatchingFields{podWorkspaceIndexKey: ws.Name},
-				}
-				err := r.List(ctx, podList, opts...)
-				if err != nil {
-					// Fallback to MatchingLabels if indexer is unavailable (e.g. in test envs)
-					log.V(1).Info("Pod field-index lookup failed, falling back to label selector", "error", err)
-					opts = []client.ListOption{
-						client.InNamespace(ws.Namespace),
-						client.MatchingLabels(deploy.Spec.Selector.MatchLabels),
-					}
-					err = r.List(ctx, podList, opts...)
-				}
-				if err == nil && len(podList.Items) > 0 {
-					selectedPod := podList.Items[0].Name
-					selectedPodStartTime = podList.Items[0].Status.StartTime
-					for _, p := range podList.Items {
-						if p.DeletionTimestamp.IsZero() && p.Status.Phase == corev1.PodRunning {
-							selectedPod = p.Name
-							selectedPodStartTime = p.Status.StartTime
-							break
-						}
-					}
-					ws.Status.PodName = selectedPod
-				}
-			} else {
-				ws.Status.Phase = aiv1alpha1.WorkspaceStarting
-				ws.Status.PodName = ""
-			}
+	if ws.Spec.Stopped {
+		ws.Status.Phase = aiv1alpha1.WorkspaceStopped
+		ws.Status.PodName = ""
+	} else if reconciledReplicas == 0 {
+		ws.Status.Phase = aiv1alpha1.WorkspaceSleeping
+		ws.Status.PodName = ""
+	} else if deployErr == nil && deploy.DeletionTimestamp.IsZero() && deploy.Status.ReadyReplicas > 0 {
+		ws.Status.Phase = aiv1alpha1.WorkspaceRunning
+
+		// Find pod name to update status using field indexer (O(1)) with fallback
+		podList := &corev1.PodList{}
+		opts := []client.ListOption{
+			client.InNamespace(ws.Namespace),
+			client.MatchingFields{podWorkspaceIndexKey: ws.Name},
 		}
+		err := r.List(ctx, podList, opts...)
+		if err != nil {
+			// Fallback to MatchingLabels if indexer is unavailable (e.g. in test envs)
+			log.V(1).Info("Pod field-index lookup failed, falling back to label selector", "error", err)
+			opts = []client.ListOption{
+				client.InNamespace(ws.Namespace),
+				client.MatchingLabels(deploy.Spec.Selector.MatchLabels),
+			}
+			err = r.List(ctx, podList, opts...)
+		}
+		if err == nil && len(podList.Items) > 0 {
+			selectedPod := podList.Items[0].Name
+			selectedPodStartTime = podList.Items[0].Status.StartTime
+			for _, p := range podList.Items {
+				if p.DeletionTimestamp.IsZero() && p.Status.Phase == corev1.PodRunning {
+					selectedPod = p.Name
+					selectedPodStartTime = p.Status.StartTime
+					break
+				}
+			}
+			ws.Status.PodName = selectedPod
+		}
+	} else if deployErr == nil || apierrors.IsNotFound(deployErr) {
+		ws.Status.Phase = aiv1alpha1.WorkspaceStarting
+		ws.Status.PodName = ""
+	} else {
+		log.Error(deployErr, "Failed to read Deployment status", "deployment", deployName)
+		return ctrl.Result{}, reconcilePath, deployErr
 	}
 
 	// Handle transitions and Idle timeout calculation
@@ -505,6 +521,9 @@ func (r *WorkspaceReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 				log.Error(err, "Failed to parse idleTimeout in requeue calculation", "value", ws.Spec.IdleTimeout)
 			}
 		}
+	}
+	if deployRes.waitingDeletion && (nextRequeue == 0 || nextRequeue > terminatingDeployRequeueDelay) {
+		nextRequeue = terminatingDeployRequeueDelay
 	}
 
 	// Update status if anything changed
@@ -1625,14 +1644,22 @@ func syncDeploymentSpec(deploy *appsv1.Deployment, desiredReplicas int32, parts 
 	return needsUpdate, nil
 }
 
+type reconcileDeploymentResult struct {
+	name              string
+	replicas          int32
+	specHashHit       bool
+	waitingDeletion   bool
+	observedRunAsUser *int64
+}
+
 func (r *WorkspaceReconciler) reconcileDeployment(
 	ctx context.Context,
 	ws *aiv1alpha1.Workspace,
 	pvcName string,
 	pvc *corev1.PersistentVolumeClaim,
 ) (string, int32, error) {
-	name, replicas, _, err := r.reconcileDeploymentWithHit(ctx, ws, pvcName, pvc)
-	return name, replicas, err
+	res, err := r.reconcileDeploymentWithHit(ctx, ws, pvcName, pvc)
+	return res.name, res.replicas, err
 }
 
 func (r *WorkspaceReconciler) reconcileDeploymentWithHit(
@@ -1640,7 +1667,7 @@ func (r *WorkspaceReconciler) reconcileDeploymentWithHit(
 	ws *aiv1alpha1.Workspace,
 	pvcName string,
 	pvc *corev1.PersistentVolumeClaim,
-) (string, int32, bool, error) {
+) (reconcileDeploymentResult, error) {
 	log := logf.FromContext(ctx)
 	deployName := ws.Name + "-deploy"
 
@@ -1649,24 +1676,47 @@ func (r *WorkspaceReconciler) reconcileDeploymentWithHit(
 	cachedDeploy := &appsv1.Deployment{}
 	cachedErr := r.Get(ctx, client.ObjectKey{Namespace: ws.Namespace, Name: deployName}, cachedDeploy)
 	if cachedErr != nil && !apierrors.IsNotFound(cachedErr) {
-		return "", 0, false, cachedErr
+		return reconcileDeploymentResult{}, cachedErr
+	}
+
+	var observedRunAsUser *int64
+	if cachedErr == nil {
+		uid := observedDeploymentRunAsUser(cachedDeploy)
+		observedRunAsUser = &uid
 	}
 
 	// Operator always owns Deployment.spec.replicas (Stopped / IdleTimeout / default 1).
 	desiredReplicas := computeDesiredReplicas(ws, log)
 
-	// Scale-down must remain available even when the egress configuration or
-	// proxy is unavailable. Never mutate a sleeping Pod template in this path.
+	// Scale-down / sleep recycling must remain available even when the egress
+	// configuration or proxy is unavailable. Never mutate a sleeping Pod template in this path.
 	if desiredReplicas == 0 {
+		if r.DeleteDeploymentOnSleep {
+			if cachedErr == nil && cachedDeploy.DeletionTimestamp.IsZero() {
+				log.Info("Deleting Deployment for sleeping/stopped Workspace", "deployment", deployName)
+				if delErr := r.Delete(ctx, cachedDeploy, client.PropagationPolicy(metav1.DeletePropagationForeground)); delErr != nil && !apierrors.IsNotFound(delErr) {
+					return reconcileDeploymentResult{}, delErr
+				}
+			}
+			return reconcileDeploymentResult{
+				name:              deployName,
+				replicas:          0,
+				observedRunAsUser: observedRunAsUser,
+			}, nil
+		}
 		if cachedErr == nil && (cachedDeploy.Spec.Replicas == nil || *cachedDeploy.Spec.Replicas != 0) {
 			before := cachedDeploy.DeepCopy()
 			zero := int32(0)
 			cachedDeploy.Spec.Replicas = &zero
 			if patchErr := r.Patch(ctx, cachedDeploy, client.MergeFrom(before)); patchErr != nil {
-				return "", 0, false, patchErr
+				return reconcileDeploymentResult{}, patchErr
 			}
 		}
-		return deployName, 0, false, nil
+		return reconcileDeploymentResult{
+			name:              deployName,
+			replicas:          0,
+			observedRunAsUser: observedRunAsUser,
+		}, nil
 	}
 
 	migrateEgress := false
@@ -1675,31 +1725,36 @@ func (r *WorkspaceReconciler) reconcileDeploymentWithHit(
 		var migrationErr error
 		modeConfig, migrationErr = r.readOrInitializeEgress(ctx)
 		if migrationErr != nil {
-			return "", 0, false, migrationErr
+			return reconcileDeploymentResult{}, migrationErr
 		}
 		migrateEgress = modeConfig.EffectiveMode() == egress.ModeAllowlist
 	}
 
 	parts, err := r.buildDesiredDeploymentSpec(ctx, ws, pvcName, pvc, migrateEgress, modeConfig)
 	if err != nil {
-		return "", 0, false, err
+		return reconcileDeploymentResult{}, err
 	}
 
 	if cachedErr == nil && deploymentMatchesCachedSpec(cachedDeploy, desiredReplicas, parts) {
 		workspaceReconcileFastpathTotal.WithLabelValues(fastpathSpecHashHit).Inc()
 		if unifiedEgressEnabled() {
 			if _, egressErr := r.ensureEgressPolicies(ctx, ws, modeConfig, false); egressErr != nil {
-				return "", 0, false, egressErr
+				return reconcileDeploymentResult{}, egressErr
 			}
 		}
-		return deployName, desiredReplicas, true, nil
+		return reconcileDeploymentResult{
+			name:              deployName,
+			replicas:          desiredReplicas,
+			specHashHit:       true,
+			observedRunAsUser: observedRunAsUser,
+		}, nil
 	}
 
 	workspaceReconcileFastpathTotal.WithLabelValues(fastpathSpecHashMiss).Inc()
 
 	if unifiedEgressEnabled() {
 		if _, migrationErr := r.prepareEgressConfig(ctx, ws, modeConfig); migrationErr != nil {
-			return "", 0, false, migrationErr
+			return reconcileDeploymentResult{}, migrationErr
 		}
 	}
 
@@ -1731,28 +1786,46 @@ func (r *WorkspaceReconciler) reconcileDeploymentWithHit(
 				},
 			}
 			if err := ctrl.SetControllerReference(ws, deploy, r.Scheme); err != nil {
-				return "", 0, false, err
+				return reconcileDeploymentResult{}, err
 			}
 			if err := r.Create(ctx, deploy); err != nil {
-				return "", 0, false, err
+				return reconcileDeploymentResult{}, err
 			}
-			return deployName, desiredReplicas, false, nil
+			return reconcileDeploymentResult{
+				name:              deployName,
+				replicas:          desiredReplicas,
+				observedRunAsUser: observedRunAsUser,
+			}, nil
 		}
-		return "", 0, false, err
+		return reconcileDeploymentResult{}, err
+	}
+
+	if !deploy.DeletionTimestamp.IsZero() {
+		log.Info("Waiting for terminating Deployment to finish deleting before recreating", "deployment", deployName)
+		return reconcileDeploymentResult{
+			name:              deployName,
+			replicas:          desiredReplicas,
+			waitingDeletion:   true,
+			observedRunAsUser: observedRunAsUser,
+		}, nil
 	}
 
 	needsUpdate, err := syncDeploymentSpec(deploy, desiredReplicas, parts)
 	if err != nil {
-		return "", 0, false, err
+		return reconcileDeploymentResult{}, err
 	}
 	if needsUpdate {
 		log.Info("Updating Deployment spec due to changes", "deployment", deployName)
 		if err := r.Update(ctx, deploy); err != nil {
-			return "", 0, false, err
+			return reconcileDeploymentResult{}, err
 		}
 	}
 
-	return deploy.Name, desiredReplicas, false, nil
+	return reconcileDeploymentResult{
+		name:              deploy.Name,
+		replicas:          desiredReplicas,
+		observedRunAsUser: observedRunAsUser,
+	}, nil
 }
 
 // computeDesiredReplicas returns the desired Deployment replica count.
