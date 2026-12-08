@@ -396,7 +396,7 @@ Service `workspace-egress` 新增端口 `metrics: 9903 → metrics`。`proxy: 31
 | 9 | `deploy/prometheus/*` | agent job、scrape job、ServiceMonitor、告警、recording | `promtool check config/rules` |
 | 10 | `deploy/grafana/dashboards/workspace-egress.json`（新）、`workspace-operator.json`（折叠行） | §5.1 | JSON 结构校验 |
 | 11 | 文档 | `deploy/prometheus/README.md`、`docs/prometheus/monitoring-dashboard-guide.md`（新增第 11 节）、`docs/reference/api_manual.md`（新接口）、`docs/README.md` 索引、`docs/architecture/network_flow_pod_to_external.md`（附录加监控入口） | — |
-| 12 | （UAT 后）`docs/runbooks/releases/v1.0.47-production-runbook.md` | 开篇列"要动的 / 随镜像走的 / 不要动的" | — |
+| 12 | （UAT 后）`docs/runbooks/releases/261211-v1.0.47-production-runbook.md` | 开篇列"要动的 / 随镜像走的 / 不要动的" | — |
 
 **端到端本地验证（实施阶段执行，不占集群）**：用真实 Go 代码生成 `bootstrap.json`/`routes.json` → 启动 `envoyproxy/envoy:v1.40.2` 容器（UID 101）+ 交叉编译的 linux `egress-sync` 容器（UID 102）共享卷与网络命名空间 → `curl` 发拒绝/放行/异常请求 → 校验 `/metrics` 与 `/egress/denied`，并复现 §3.1 轮转与 §3.3 重放。
 
