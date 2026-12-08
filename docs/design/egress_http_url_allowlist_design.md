@@ -254,9 +254,9 @@ hcm := object{
      - `description: '仅适用于明文 HTTP 接口（强制经代理放行，不支持 HTTPS 及直连绕过）；目标不可与上方 IP / 域名规则重复'`
      - `fields: ['host', 'port', 'matchType', 'path', 'methods']`
      - `initial: { host: '', port: 80, matchType: 'prefix', path: '/', methods: 'GET,POST' }`
-   - `LABELS` 补充：`matchType: '匹配方式 (exact / prefix)'`、`path: 'URL 路径 (如 /v1/chat)'`、`methods: 'HTTP 方法 (逗号分隔，留空不限)'`；
+   - `LABELS` 补充：`matchType: '匹配方式 (exact / prefix)'`、`path: 'URL 路径 (如 /v1/chat)'`、`methods: 'HTTP 方法 (逗号分隔，留空不限)'`；`host` 标签在 `httpURLs` 卡片内覆盖为 `'IPv4 / 完整域名'`（`domains` 卡片仍为 `'完整域名'`）；
    - `load()` 中将后端返回的 `httpURLs[].methods`（`string[]`）转为逗号字符串（如 `['GET','POST']` → `'GET,POST'`，空数组 → `''`）；
-   - `performSave()` 中将 `httpURLs[].methods` 字符串拆回 `string[]`（空字符串 → `[]` / 省略，自动 `trim().toUpperCase()`，校验非空项）；
+   - `performSave()` 中将 `httpURLs[].methods` 字符串拆回 `string[]`（空字符串 → `[]` / 省略，`*`/`ALL` 与批量导入同等视为不限，自动 `trim().toUpperCase()`，校验非空项；`host`/`matchType` 同步 `trim().toLowerCase()`，与 `parseBulk` 共用 `parseHTTPMethods`）；
    - 批量输入框 `placeholder` 示例：`12.244.130.39 80 exact /v1/chat/completions POST\n12.244.130.39 80 prefix /v1/models GET`；
    - 改完前端后**必须执行构建并同步嵌入文件**：`cd web/portal && npm run build`（生成新的 `cmd/api-server/portal.html`），并运行 `node web/portal/scripts/test-egress-bulk.mjs`（同步补充 `httpURLs` 批量解析测试）。
 

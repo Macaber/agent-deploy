@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { apiUrl } from '@/lib/api';
 import { useApp } from '@/store';
-import { parseBulk, formatBulk, type BulkGroup } from '@/lib/egress-bulk';
+import { parseBulk, formatBulk, parseHTTPMethods, type BulkGroup } from '@/lib/egress-bulk';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card';
 import { Input, Textarea } from '@/components/ui/input';
@@ -92,7 +92,7 @@ const MODE_LABELS: Record<Mode, string> = {
 
 const MODE_DESCRIPTIONS: Record<Mode, string> = {
   legacy: '沿用原有网络策略，仅放行平台默认服务',
-  allowlist: '按配置的 IP/CIDR、域名及基础服务放行',
+  allowlist: '按配置的 IP/CIDR、域名、HTTP 接口及基础服务放行',
   unrestricted: '开放所有 Workspace 出站访问（直连）',
 };
 
@@ -110,6 +110,7 @@ const GROUPS: Array<{
   description: string;
   fields: string[];
   initial: Row;
+  labels?: Record<string, string>;
 }> = [
   {
     key: 'ips',
@@ -139,6 +140,7 @@ const GROUPS: Array<{
       '仅适用于明文 HTTP 接口（强制经代理放行，不支持 HTTPS 及直连绕过）；目标不可与上方 IP / 域名规则重复',
     fields: ['host', 'port', 'matchType', 'path', 'methods'],
     initial: { host: '', port: 80, matchType: 'prefix', path: '/', methods: 'GET,POST' },
+    labels: { host: 'IPv4 / 完整域名' },
   },
 ];
 
@@ -300,15 +302,12 @@ export function EgressView() {
         }
         return { ...r, podSelector: selector };
       });
-      const httpURLs = config.httpURLs.map((r) => {
-        const methods = String(r.methods ?? '')
-          .split(',')
-          .map((m) => m.trim().toUpperCase())
-          .filter(Boolean);
-        if (methods.some((m) => !['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'].includes(m)))
-          throw new Error('HTTP 方法须为 GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS，逗号分隔');
-        return { ...r, methods };
-      });
+      const httpURLs = config.httpURLs.map((r) => ({
+        ...r,
+        host: String(r.host ?? '').trim().toLowerCase(),
+        matchType: String(r.matchType ?? '').trim().toLowerCase(),
+        methods: parseHTTPMethods(String(r.methods ?? '')),
+      }));
 
       await request({
         method: 'PUT',
@@ -675,7 +674,7 @@ export function EgressView() {
                       <p className="text-[11px] leading-relaxed text-muted-foreground">
                         每行一条，按以下顺序用制表符（Tab）或空格分隔：
                         <span className="font-mono font-medium text-foreground">
-                          {' ' + g.fields.map((f) => LABELS[f]).join(' → ')}
+                          {' ' + g.fields.map((f) => g.labels?.[f] ?? LABELS[f]).join(' → ')}
                         </span>
                         。追加后需点击底部“保存配置”正式提交。
                       </p>
@@ -743,7 +742,7 @@ export function EgressView() {
                           {g.fields.map((f) => (
                             <div key={f} className="flex min-w-0 flex-col gap-1">
                               <label className="truncate text-[10px] font-medium text-muted-foreground">
-                                {LABELS[f]}
+                                {g.labels?.[f] ?? LABELS[f]}
                               </label>
                               <Input
                                 disabled={busy}
@@ -764,7 +763,7 @@ export function EgressView() {
                                   }));
                                 }}
                                 className="h-8 font-mono text-xs"
-                                placeholder={LABELS[f]}
+                                placeholder={g.labels?.[f] ?? LABELS[f]}
                               />
                             </div>
                           ))}

@@ -98,12 +98,16 @@ func TestPolicyInheritsBaseServices(t *testing.T) {
 	if last.To[0].NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != "monitoring" || last.To[0].PodSelector.MatchLabels["app.kubernetes.io/name"] != "otel-collector" {
 		t.Fatalf("inherited rule missing: %+v", last)
 	}
+	excluded := false
 	for _, req := range last.To[0].PodSelector.MatchExpressions {
 		if req.Key == "app" && req.Operator == "NotIn" && len(req.Values) == 1 && req.Values[0] == "workspace" {
-			return
+			excluded = true
+			break
 		}
 	}
-	t.Fatal("inherited rule could select Workspace Pods")
+	if !excluded {
+		t.Fatal("inherited rule could select Workspace Pods")
+	}
 	// An administrator entry identical to the inherited one must not duplicate.
 	c.Services = append(c.Services, otel)
 	p, err = c.WorkspacePolicy("work", "proxy", []string{"10.0.0.0/8"}, []Service{otel})

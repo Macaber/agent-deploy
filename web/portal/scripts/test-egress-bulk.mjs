@@ -3,7 +3,7 @@ import {readFileSync} from 'node:fs';
 import ts from 'typescript';
 const source=readFileSync(new URL('../src/lib/egress-bulk.ts', import.meta.url),'utf8');
 const js=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
-const {parseBulk,formatBulk}=await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const {parseBulk,formatBulk,parseHTTPMethods}=await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 assert.deepEqual(parseBulk('ips','192.0.2.1/32 tcp 443\r\n\n192.0.2.2/32\tUDP\t53'),[{cidr:'192.0.2.1/32',protocol:'TCP',port:443},{cidr:'192.0.2.2/32',protocol:'UDP',port:53}]);
 assert.deepEqual(parseBulk('domains','API.EXAMPLE.COM 443'),[{host:'api.example.com',port:443}]);
 const service=parseBulk('services','Cluster DNS\tkube-system\tk8s-app=kube-dns,role=dns\tudp\t53');
@@ -17,4 +17,8 @@ assert.deepEqual(url,[{host:'12.244.130.39',port:80,matchType:'exact',path:'/v1/
 assert.equal(formatBulk('httpURLs',url),'12.244.130.39\t80\texact\t/v1/chat/completions\tPOST,PUT\nmodel.internal.bocom.com\t8080\tprefix\t/api\t*');
 assert.deepEqual(parseBulk('httpURLs',formatBulk('httpURLs',url)),url);
 for(const input of ['h.example 80 regex /a GET','h.example 80 exact a GET','h.example 80 exact /a CONNECT','h.example 80 exact /a FETCH','h.example 80 exact /a GET extra','h.example 80 exact /a']) assert.throws(()=>parseBulk('httpURLs',input));
+assert.deepEqual(parseHTTPMethods(' get , Post '),['GET','POST']);
+assert.deepEqual(parseHTTPMethods('GET,,POST,'),['GET','POST']);
+for(const input of ['','  ','*','ALL','all']) assert.deepEqual(parseHTTPMethods(input),[]);
+for(const input of ['CONNECT','FETCH','GET,fetch']) assert.throws(()=>parseHTTPMethods(input));
 console.log('Bulk parsing tests passed');

@@ -6,6 +6,14 @@ export const bulkFields = {
  httpURLs: ['host', 'port', 'matchType', 'path', 'methods'],
 } as const;
 export const httpMethods = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'];
+export function parseHTTPMethods(raw: string): string[] {
+ const text = raw.trim();
+ if (!text || text === '*' || text.toUpperCase() === 'ALL') return [];
+ const methods = text.split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+ if (!methods.length || methods.some(m => !httpMethods.includes(m)))
+  throw new Error('HTTP 方法须为 GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS（逗号分隔），不限方法请填 *');
+ return methods;
+}
 export type BulkGroup = keyof typeof bulkFields;
 export function parseBulk(group: BulkGroup, text: string): BulkRow[] {
  const result: BulkRow[] = [];
@@ -27,14 +35,10 @@ export function parseBulk(group: BulkGroup, text: string): BulkRow[] {
    row.matchType = String(row.matchType).toLowerCase();
    if (!['exact', 'prefix'].includes(String(row.matchType))) throw new Error(`第 ${index + 1} 行：匹配方式须为 exact 或 prefix`);
    if (!String(row.path).startsWith('/')) throw new Error(`第 ${index + 1} 行：路径须以 / 开头`);
-   const raw = String(row.methods).trim();
-   if (raw === '*' || raw.toUpperCase() === 'ALL') {
-    row.methods = '';
-   } else {
-    const methods = raw.split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
-    if (!methods.length || methods.some(m => !httpMethods.includes(m)))
-     throw new Error(`第 ${index + 1} 行：HTTP 方法须为 GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS（逗号分隔），不限方法请填 *`);
-    row.methods = methods.join(',');
+   try {
+    row.methods = parseHTTPMethods(String(row.methods)).join(',');
+   } catch (e) {
+    throw new Error(`第 ${index + 1} 行：${(e as Error).message}`);
    }
   }
   if (group === 'services') {
