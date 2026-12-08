@@ -949,7 +949,7 @@ spec:
               key: EGRESS_PROTECTED_CIDRS
               name: workspace-egress-boundary
               optional: true
-        image: workspace-operator:v1.0.46
+        image: workspace-operator:v1.0.47
         livenessProbe:
           httpGet:
             path: /healthz
