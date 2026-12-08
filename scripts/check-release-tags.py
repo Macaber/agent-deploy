@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """发布前镜像 tag 一致性检查。
 
-背景：egress-install.*.yaml 里的 api-server 镜像不是给 api-server 本体用的，而是给
+背景：egress-install.yaml 里的 api-server 镜像不是给 api-server 本体用的，而是给
 出网代理里的 egress-sync 容器用的（egress-sync 二进制打包在 api-server 镜像里）。
 只有 egress-sync 自身变化时才需要升这个 tag；忘了升会让代理悄悄跑旧版 egress-sync。
 
@@ -11,7 +11,7 @@
 检查项：
     1. deploy/install.yaml 的 operator tag 必须等于 config/manager/kustomization.yaml 的 newTag。
     2. 若 <base> 以来改动了 cmd/egress-sync、internal/egress 或 Dockerfile.api-server，
-       则 egress-install.*.yaml 里所有 api-server tag 必须等于 deploy/api-server-deploy.yaml 的 tag。
+       则 egress-install.yaml 里的 api-server tag 必须等于 deploy/api-server-deploy.yaml 的 tag。
 """
 import argparse
 import os
@@ -25,9 +25,7 @@ OPERATOR_IMAGE = "deploy/install.yaml"
 OPERATOR_KUSTOMIZATION = "config/manager/kustomization.yaml"
 API_SERVER_IMAGE = "deploy/api-server-deploy.yaml"
 EGRESS_INSTALLS = [
-    "deploy/production-egress/egress-install.old.yaml",
-    "deploy/production-egress/egress-install.new.yaml",
-    "deploy/production-egress/egress-install.production.yaml",
+    "deploy/production-egress/egress-install.yaml",
 ]
 EGRESS_SYNC_PATHS = ("cmd/egress-sync/", "internal/egress/", "Dockerfile.api-server")
 
@@ -80,7 +78,7 @@ def main():
                 failed = True
                 print("[FAIL] %s 的 api-server tag %s != api-server-deploy.yaml 的 %s" % (rel, t, api))
         if not failed:
-            print("[OK]   所有 egress-install.*.yaml 的 api-server tag 均为 %s" % api[0])
+            print("[OK]   egress-install.yaml 的 api-server tag 为 %s" % api[0])
     else:
         print("[INFO] %s 以来未改动 egress-sync（%s），egress-install 的 api-server tag 无需同步（当前 %s）"
               % (args.base, ", ".join(EGRESS_SYNC_PATHS), sorted({t for v in installs.values() for t in v})))

@@ -142,7 +142,7 @@ flowchart TB
 │   ├── api-server-deploy.yaml     # API-Server 3 副本 + PDB + Service/Ingress + Egress/BatchRestart RBAC
 │   ├── ingress-deploy.yaml        # Ingress-Nginx 控制器（Service NodePort 32080/32443 + 高并发调优参数）
 │   ├── workspace-gateway-deploy.yaml # 统一入口网关（4副本 + 泛域名 Ingress + Service/PDB/RBAC）
-│   ├── production-egress/         # 统一出站生产安装清单（egress-install.{production,old,new}.yaml & legacy 初始配置）
+│   ├── production-egress/         # 统一出站生产安装清单（egress-install.yaml 两集群通用、egress-boundary.{old,new}.yaml 各集群网段清单 & legacy 初始配置）
 │   ├── oss/ & oss-public/         # 【生产主线】OSS CSI Controller/Plugin/Secret/SC 及公共共享 PV/PVC 模板
 │   ├── migrate-server-deploy.yaml # LocalPath -> OSS 迁移 DaemonSet 清单
 │   ├── oss-migrate-server-deploy.yaml # OSS -> OSS 迁移 Deployment 清单

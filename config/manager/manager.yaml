@@ -146,7 +146,7 @@ spec:
         # Infrastructure inventory (Pod/Service/node CIDRs, comma-separated).
         # Read from the SAME ConfigMap the egress guard consumes (envFrom), so
         # one install.yaml serves every cluster and the value has a single
-        # owner per cluster: deploy/production-egress/egress-install.<cluster>.yaml.
+        # owner per cluster: deploy/production-egress/egress-boundary.<cluster>.yaml.
         # No per-cluster sed of this file is needed anymore. optional: true keeps
         # dev/e2e clusters without egress bootable; a missing value still fails
         # closed in allowlist mode ("protected network inventory is required").

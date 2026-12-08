@@ -62,7 +62,7 @@
 | 凭证 | [secret.yaml](../../deploy/oss/secret.yaml)（`default/oss-secret`） | OSS AccessKey，供 SC 与 PV 的 secret 引用 |
 | 个人卷 | [storageclass.yaml](../../deploy/oss/storageclass.yaml)（`alicloud-oss`） | 声明 Bucket / Endpoint / ossfs 1.0 参数；Operator 据此创建静态 PV |
 | 共享卷 | [shared_pv_template.yaml](../../deploy/oss-public/shared_pv_template.yaml)、[shared_pvc_template.yaml](../../deploy/oss-public/shared_pvc_template.yaml) | 公共资产 RWX 共享（`global-oss-share-pv` / `global-oss-share-pvc`） |
-| 统一出站控制 | [egress-install.production.yaml](../../deploy/production-egress/egress-install.production.yaml)、[egress-legacy-initial.yaml](../../deploy/production-egress/egress-legacy-initial.yaml) | `workspace-egress-boundary` 网段清单、Envoy + `egress-guard` + `egress-sync` 共享出站代理 |
+| 统一出站控制 | [egress-install.yaml](../../deploy/production-egress/egress-install.yaml)、[egress-boundary.old.yaml](../../deploy/production-egress/egress-boundary.old.yaml)（新集群复制一份填网段）、[egress-legacy-initial.yaml](../../deploy/production-egress/egress-legacy-initial.yaml) | `workspace-egress-boundary` 网段清单、Envoy + `egress-guard` + `egress-sync` 共享出站代理 |
 | 统一入口网关 | [workspace-gateway-deploy.yaml](../../deploy/workspace-gateway-deploy.yaml) | 4 副本路由网关 + `*.bocomcode` 泛域名 Ingress，替代单 Workspace 独立 Ingress |
 | 监控与看板 | [prometheus-agent-deploy.yaml](../../deploy/prometheus/prometheus-agent-deploy.yaml)、[workspace-operator.json](../../deploy/grafana/dashboards/workspace-operator.json)、[workspace-gateway.json](../../deploy/grafana/dashboards/workspace-gateway.json) | 集群内轻量 Prometheus Agent 推送（或 ServiceMonitor/Scrape）+ Grafana 全链路看板与网关专属看板 |
 
@@ -203,7 +203,7 @@ GOWORK=off make build-installer IMG=workspace-operator:v1.0.46
 | `deploy/oss/storageclass.yaml` | `alicloud-oss` StorageClass | ✅ |
 | `deploy/oss-public/shared_pv_template.yaml`、`shared_pvc_template.yaml` | 共享 PV/PVC（`global-oss-share-pv` / `global-oss-share-pvc`） | ✅ |
 | `deploy/ingress-deploy.yaml` | Ingress 控制器 | ✅ |
-| `deploy/production-egress/egress-legacy-initial.yaml`、`egress-install.production.yaml` | 统一出站默认策略、边界 ConfigMap（`workspace-egress-boundary`）与共享 Envoy 代理 | ✅ |
+| `deploy/production-egress/egress-legacy-initial.yaml`、`egress-boundary.<集群>.yaml`、`egress-install.yaml` | 统一出站默认策略、边界 ConfigMap（`workspace-egress-boundary`）与共享 Envoy 代理 | ✅ |
 | `deploy/workspace-gateway-deploy.yaml` | 统一入口网关（4 副本）+ `*.bocomcode` 泛域名 Ingress | ✅ |
 | `deploy/install.yaml` | CRD + Operator 一键安装包 | ✅ |
 | `deploy/api-server-deploy.yaml` | API-Server（3 副本）/ Service / Ingress | ✅ |
@@ -565,11 +565,11 @@ Operator 会据此自动创建以下资源（**无需手工创建**）：
    kubectl create namespace agent-deploy-system --dry-run=client -o yaml | kubectl apply -f -
    ```
 
-2. **填写集群边界与代理清单**（[`deploy/production-egress/egress-install.production.yaml`](../../deploy/production-egress/egress-install.production.yaml)）：
-   * 替换 `workspace-egress-boundary` ConfigMap 中的两个占位符：
-     * `EGRESS_DNS_SERVERS`（原 `__PRODUCTION_DNS_IPV4__`）：集群内 CoreDNS / 上游 DNS 的明确 IPv4 地址（逗号分隔）；
-     * `EGRESS_PROTECTED_CIDRS`（原 `__PRODUCTION_PROTECTED_CIDRS__`）：集群 Pod CIDR、Service CIDR、节点网段及内网管理网段（逗号分隔），`egress-guard` 和 Operator 共用此清单。
-   * 替换 `workspace-egress` Deployment 的调度占位符 `__PRODUCTION_NODE_NAME__`（或改为多副本反亲和调度策略），并按实际镜像源调整 `egress-guard`、`api-server`（`/egress-sync`）和 `envoyproxy/envoy` 的镜像地址。
+2. **准备集群边界清单**：复制 `deploy/production-egress/egress-boundary.old.yaml` 为该集群一份（如 `egress-boundary.<集群>.yaml`），填 `workspace-egress-boundary` ConfigMap 的两个值：
+     * `EGRESS_DNS_SERVERS`：集群内 CoreDNS / 上游 DNS 的明确 IPv4 地址（逗号分隔）；
+     * `EGRESS_PROTECTED_CIDRS`：集群 Pod CIDR、Service CIDR、所有节点管理 IP（/32）及内网管理网段（逗号分隔），`egress-guard` 和 Operator 共用此清单。
+   * `egress-install.yaml` 两集群通用、无需改；代理只调度到打了 `workspace.bocom.io/egress-node=true` 标签的节点（至少 3 个，见 261211 投产手册步骤 3b）。
+   * 按实际镜像源在 `egress-install.yaml` 里调整 `egress-guard`、`api-server`（`/egress-sync`）和 `envoyproxy/envoy` 的镜像地址。
 
 3. **初始化默认出站策略（仅首次安装使用 `kubectl create`）**：
 
@@ -583,7 +583,8 @@ Operator 会据此自动创建以下资源（**无需手工创建**）：
 4. **部署代理与边界配置并验证就绪**：
 
    ```bash
-   kubectl apply -f ./deploy/production-egress/egress-install.production.yaml
+   kubectl apply -f ./deploy/production-egress/egress-boundary.<集群>.yaml   # 先建边界 ConfigMap
+   kubectl apply -f ./deploy/production-egress/egress-install.yaml
    kubectl -n agent-deploy-system get cm workspace-egress-boundary workspace-egress-config
    kubectl -n agent-deploy-system rollout status deploy/workspace-egress --timeout=180s
    kubectl -n agent-deploy-system get pods -l app.kubernetes.io/name=workspace-egress -o wide
@@ -1221,7 +1222,7 @@ ACK 环境的差异点（托管 CSI / Ingress 无需自行部署）在该 README
 - `workspace-operator.tar`：新版 Operator，沿用原交付文件名。
 - `api-server.tar`：新版 API，内含 `/api-server` 和 `/egress-sync`，不额外发送旧独立 sync 镜像。
 - `egress-proxy-base-20261120.tar`：Envoy 与 guard 两个新增基础镜像。
-- `egress-install.production.yaml`：一体化安装文件（增量权限 + 边界 ConfigMap + 代理 SA/Deployment/Service），每个集群填好占位符后使用；旧分文件 `egress-proxy.production.yaml`、`egress-boundary.production.yaml` 已合并废弃，不随包发送。
+- `egress-install.yaml`：两集群通用的安装文件（增量权限 + 代理 SA/Deployment/Service），不含集群数据；`egress-boundary.<old|new>.yaml`：各集群的边界 ConfigMap（DNS + 保护网段），首装**先 apply 它、再 apply egress-install.yaml**（12-08 起从安装文件拆出；新集群复制一份填网段）。
 - `egress-legacy-initial.yaml`：默认模式初始化（create-only）。
 - `ai.example.com_workspaces.yaml`：只用于比对/按需更新生产 CRD，不删除已有 CRD。
 - `egress-production-inspect.sh`、`egress-production-runbook.md`、`SHA256SUMS`：现场只读核对、执行手册、校验清单。

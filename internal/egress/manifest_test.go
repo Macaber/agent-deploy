@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -29,9 +30,9 @@ func TestDeployManifestsDecodeIntoAPITypes(t *testing.T) {
 	}
 	for _, rel := range []string{
 		"deploy/egress-proxy.yaml",
-		"deploy/production-egress/egress-install.old.yaml",
-		"deploy/production-egress/egress-install.new.yaml",
-		"deploy/production-egress/egress-install.production.yaml",
+		"deploy/production-egress/egress-install.yaml",
+		"deploy/production-egress/egress-boundary.old.yaml",
+		"deploy/production-egress/egress-boundary.new.yaml",
 		"deploy/api-server-deploy.yaml",
 	} {
 		t.Run(rel, func(t *testing.T) {
@@ -55,6 +56,16 @@ func TestDeployManifestsDecodeIntoAPITypes(t *testing.T) {
 				name := ""
 				if meta, ok := doc["metadata"].(map[string]any); ok {
 					name, _ = meta["name"].(string)
+				}
+				// egress-install.yaml is cluster-agnostic: per-cluster inventory must stay in egress-boundary.<cluster>.yaml.
+				if rel == "deploy/production-egress/egress-install.yaml" && kind == "ConfigMap" {
+					t.Fatalf("document %d: ConfigMap %q must live in egress-boundary.<cluster>.yaml, not in egress-install.yaml", i, name)
+				}
+				if strings.HasPrefix(rel, "deploy/production-egress/egress-boundary.") {
+					data, _ := doc["data"].(map[string]any)
+					if kind != "ConfigMap" || name != BoundaryConfigMapName || data["EGRESS_DNS_SERVERS"] == nil || data[BoundaryProtectedKey] == nil {
+						t.Fatalf("document %d: %s must only contain ConfigMap %s with EGRESS_DNS_SERVERS and %s", i, rel, BoundaryConfigMapName, BoundaryProtectedKey)
+					}
 				}
 				var into any
 				switch kind {

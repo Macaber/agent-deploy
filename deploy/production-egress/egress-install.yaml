@@ -1,5 +1,8 @@
-# OLD cluster install bundle (master wdceuvd11). Pre-filled from 2026-11-17 survey;
-# admin confirmed NO separate management network, so no placeholder remains (FINAL).
+# Egress install bundle, IDENTICAL for every cluster: RBAC + proxy ServiceAccount/Deployment/Service/PDB.
+# The per-cluster inventory (DNS, protected CIDRs) is NOT in this file. It lives in ConfigMap
+# workspace-egress-boundary, applied from egress-boundary.<cluster>.yaml (present on every cluster since
+# 2026-11-20; on a fresh cluster apply the boundary file FIRST). Operator, egress-guard and api-server read
+# that ConfigMap at runtime, so applying this file never touches the inventory and node changes never touch this file.
 # Offline route without a registry: keep local image tags unchanged; all imagePullPolicy are IfNotPresent.
 # Business policy initialization is intentionally separate: use kubectl create.
 # Unified egress configuration is stored in the operator namespace.
@@ -122,16 +125,6 @@ subjects:
 - kind: ServiceAccount
   name: agent-deploy-controller-manager
   namespace: agent-deploy-system
----
-# Pre-filled from 2026-11-17 survey (DNS 10.243.0.10; Pod 10.244.0.0/16; Service 10.243.0.0/16; node IPs /32).
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: workspace-egress-boundary
-  namespace: agent-deploy-system
-data:
-  EGRESS_DNS_SERVERS: "10.243.0.10"
-  EGRESS_PROTECTED_CIDRS: "10.244.0.0/16,10.243.0.0/16,182.232.103.17/32,182.232.103.30/32,182.232.103.32/32,182.232.103.36/32,182.232.103.38/32,182.232.103.40/32,182.251.239.233/32"
 ---
 # Development deployment. Requires workspace-egress-boundary ConfigMap with
 # EGRESS_PROTECTED_CIDRS (all Pod/node/service management ranges) and

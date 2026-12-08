@@ -386,7 +386,7 @@ spec:
        kubectl -n agent-deploy-system get cm workspace-egress-boundary -o jsonpath='{.data.EGRESS_PROTECTED_CIDRS}'; echo
        kubectl -n agent-deploy-system get deploy agent-deploy-controller-manager -o yaml | grep -A1 'name: EGRESS_PROTECTED_CIDRS'
        ```
-     - **万一 ConfigMap 不存在**（egress-guard 同样依赖它，缺失本身就是故障）：用该集群 `deploy/production-egress/egress-install.<集群>.yaml` 里的值补建，**不要**改回 sed install.yaml。`create` 在已存在时会报错，天然防止覆盖线上值：
+     - **万一 ConfigMap 不存在**（egress-guard 同样依赖它，缺失本身就是故障）：用该集群 `deploy/production-egress/egress-boundary.<old|new>.yaml` 里的值补建（或直接 `kubectl apply -f` 该文件），**不要**改回 sed install.yaml。`create` 在已存在时会报错，天然防止覆盖线上值：
        ```bash
        # 老集群（wdceuvd11）
        kubectl -n agent-deploy-system create configmap workspace-egress-boundary \

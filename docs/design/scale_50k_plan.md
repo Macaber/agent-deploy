@@ -182,7 +182,7 @@
   - [internal/egress/store.go](../../internal/egress/store.go) (`RememberConfiguration`)
   - [internal/egress/envoy.go](../../internal/egress/envoy.go) (`Bootstrap`)
   - [cmd/api-server/egress_status.go](../../cmd/api-server/egress_status.go) (`egressStatusHandler`, `observeEgressMigration`)
-  - [deploy/production-egress/egress-install.production.yaml](../../deploy/production-egress/egress-install.production.yaml)
+  - [deploy/production-egress/egress-install.yaml](../../deploy/production-egress/egress-install.yaml)
 - **当前主干进度对照**：
   - ✅ **已合入**：`broadcastPacer` 分批限速入队（500/批、间隔 2s）与 `cleanupUnusedEgressPolicies` 稳态 `migrationCleanupDone` 缓存跳过 + Pod 按标签筛选（`feature-egress-broadcast-pacing`）；`RememberConfiguration` 先读缓存再 Create（随任务包 A `fc599c23` 合入）；`deploy/egress-proxy.yaml` 已移除 `nodeSelector`（`4ba4b766`）。
   - ❌ **5 万规模下仍需本任务包完成**：未收敛期 30 并发深拷贝 `DeploymentList`、同模式/休眠态无效广播、`requireLoadedProxy` 无缓存直连、`egress_status.go` 直连全量 List、生产版 `egress-install.production.yaml` 单节点 `nodeSelector` 与 2×512Mi 容量不足、`envoy.go` `max_hosts` 扩容。
@@ -201,7 +201,7 @@
      - 禁止 HTTP 请求路径直连 APIServer 全量 List；
      - 在 `api-server` 后台起异步聚合协程（每 `10s` 更新一次内存快照），复用 `workspaceCache` + 轻量裁剪的 `Deployment`/`Pod` Informer，将 `Workspace × Deployment` 嵌套循环改为 `map[string]DeploymentSummary` 的 $O(1)$ 查找，只保留前 N 条（如 100 条）`pendingWorkspaces` 样本供前端展示。
   - [ ] 5. **Envoy 代理数据面高可用扩容**：
-     - 移除 [egress-install.production.yaml](../../deploy/production-egress/egress-install.production.yaml#L184-L185) 中的单节点 `nodeSelector`（注：[egress-proxy.yaml](../../deploy/egress-proxy.yaml) 已在 `4ba4b766` 移除）；
+     - 移除 [egress-install.yaml](../../deploy/production-egress/egress-install.yaml) 中的单节点 `nodeSelector`（注：[egress-proxy.yaml](../../deploy/egress-proxy.yaml) 已在 `4ba4b766` 移除）；
      - 改为多节点反亲和 + HPA（基线 `4~6` 副本，上限 `12+` 副本，单副本 `4C / 2~4Gi`，`--concurrency 4`）；
      - [envoy.go](../../internal/egress/envoy.go#L59) 的 `max_hosts` 从 `1024` 提升至 `8192`~`16384`，并确保 `egress-sync` 上报注解和探针频率在多副本下可控。
 - **验收标准**：

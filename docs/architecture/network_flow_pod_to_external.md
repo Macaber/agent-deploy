@@ -11,7 +11,7 @@
 > - guard iptables 规则：`internal/egress/guard.go`
 > - Operator 接管与代理注入：`internal/controller/egress.go`
 > - 同步器与状态回报：`cmd/egress-sync/main.go`、`internal/egress/sync.go`、`status.go`
-> - 部署清单：`deploy/production-egress/egress-install.production.yaml`
+> - 部署清单：`deploy/production-egress/egress-install.yaml`（两集群通用）+ `egress-boundary.<old|new>.yaml`（各集群网段清单）
 >
 > 投产操作步骤见 [egress-production-runbook.md](../runbooks/releases/egress-production-runbook.md)；本文只讲原理，不含操作命令。
 
@@ -531,7 +531,7 @@ stateDiagram-v2
 | ConfigMap 变化 → 全量重协调映射 | `internal/controller/egress.go:154-163` |
 | 三模式策略生成与旧策略清理 | `internal/controller/egress.go:36-119` |
 | 首次初始化（读不到配置自动 legacy） | `internal/controller/egress.go:262-272` |
-| 代理 Deployment（4 容器结构、RBAC、边界） | `deploy/production-egress/egress-install.production.yaml` |
+| 代理 Deployment（4 容器结构、RBAC、边界） | `deploy/production-egress/egress-install.yaml`（边界 ConfigMap 在 `egress-boundary.<old|new>.yaml`） |
 | API 接口（GET/PUT config、status） | `cmd/api-server/egress.go`、`egress_status.go` |
 | 管理页面 | `web/portal/src/components/egress-view.tsx` |
 

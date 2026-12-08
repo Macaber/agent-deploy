@@ -1,0 +1,16 @@
+# NEW cluster (master tjyqcellm05) infrastructure inventory -> ConfigMap workspace-egress-boundary.
+# This is the ONLY per-cluster file. egress-install.yaml is identical on every cluster and reads this
+# ConfigMap at runtime (Operator env valueFrom, egress-guard envFrom, api-server GET), so it never needs
+# to change when nodes are added or removed: edit EGRESS_PROTECTED_CIDRS here AND patch the live ConfigMap,
+# then restart deployment/workspace-egress and deployment/agent-deploy-controller-manager (both read it
+# only at pod start). Full procedure: docs/runbooks/releases/261211-v1.0.47-production-runbook.md section 5.3.
+# On a fresh cluster: copy this file, fill DNS / Pod+Service CIDR / every node management IP (/32),
+# then apply this file FIRST and egress-install.yaml second.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: workspace-egress-boundary
+  namespace: agent-deploy-system
+data:
+  EGRESS_DNS_SERVERS: "10.243.0.10"
+  EGRESS_PROTECTED_CIDRS: "10.244.0.0/16,10.243.0.0/16,182.232.101.15/32,182.232.101.27/32,182.232.101.31/32,182.232.101.35/32,182.232.101.43/32,182.232.101.51/32,182.232.100.231/32,182.232.100.241/32"
