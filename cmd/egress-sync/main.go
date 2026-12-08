@@ -26,6 +26,13 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 )
 
+// Envoy reloads the routes file asynchronously. Polling briefly after a write
+// closes the window in which every new Workspace wakeup would see "syncing".
+const (
+	postWritePollEvery = 200 * time.Millisecond
+	postWritePollFor   = 2 * time.Second
+)
+
 func main() {
 	dir := flag.String("directory", "/var/lib/envoy", "Shared dynamic configuration directory")
 	initOnly := flag.Bool("init", false, "Write deny-all bootstrap before Envoy starts")
@@ -106,11 +113,15 @@ func run(dir string, initOnly bool) error {
 		return err
 	}
 	go informer.Run(ctx.Done())
+	// Readiness follows the data plane, not the desired configuration: a
+	// ConfigMap that is missing or rejected must not evict a replica that is
+	// still serving the last good routes, or a config typo becomes an outage.
+	// Migration stays gated on the published annotation (state=loaded).
 	var ready atomic.Bool
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
 		if !ready.Load() {
-			http.Error(w, "configuration not loaded", 503)
+			http.Error(w, "Envoy has not loaded any route configuration", 503)
 			return
 		}
 		w.WriteHeader(200)
@@ -134,64 +145,74 @@ func run(dir string, initOnly bool) error {
 	defer ticker.Stop()
 	wanted, written := "", ""
 	var lastError string
-	apply := func() {
+	// apply returns true when a new routes file was written.
+	apply := func() bool {
 		object, exists, err := informer.GetStore().GetByKey(ns + "/" + egress.ConfigMapName)
 		if err != nil || !exists {
 			wanted = ""
 			lastError = "Unified policy is missing"
-			ready.Store(false)
-			return
+			return false
 		}
 		c, err := egress.Decode([]byte(object.(*corev1.ConfigMap).Data[egress.ConfigKey]))
 		if err != nil {
 			wanted = ""
 			lastError = err.Error()
-			ready.Store(false)
-			return
+			return false
 		}
 		wanted = c.Revision()
 		if wanted != written {
-			ready.Store(false)
 			if err = egress.ReplaceRoutes(path, c); err != nil {
 				lastError = err.Error()
-				return
+				return false
 			}
 			written = wanted
+			lastError = ""
+			return true
 		}
 		lastError = ""
+		return false
 	}
-	observe := func() {
-		actual := ""
+	observe := func() string {
+		actual, envoyErr := "", ""
+		adminOK := false
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:9901/config_dump?resource=dynamic_route_configs", nil)
 		if err != nil {
-			lastError = err.Error()
+			envoyErr = err.Error()
 		} else {
-			// Full config dump is needed to identify the RoutesConfigDump type.
-			req.URL.RawQuery = ""
 			resp, e := httpClient.Do(req)
 			if e != nil {
-				lastError = e.Error()
+				envoyErr = e.Error()
 			} else {
 				b, e := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
 				_ = resp.Body.Close()
 				if e == nil && resp.StatusCode == 200 {
+					adminOK = true
 					actual, e = egress.LoadedRevision(b)
 				} else if e == nil {
 					e = fmt.Errorf("Envoy admin returned %d", resp.StatusCode)
 				}
 				if e != nil {
-					lastError = e.Error()
+					envoyErr = e.Error()
 				}
 			}
 		}
+		// A rejected update still leaves Envoy serving the previous version
+		// (actual != "") on a live admin endpoint: that replica stays Ready and
+		// state=failed blocks new migrations. Only an unreachable admin or no
+		// loaded routes at all makes the replica not Ready.
+		ready.Store(adminOK && actual != "")
 		state := "syncing"
-		if lastError != "" {
+		switch {
+		case lastError != "" || envoyErr != "":
 			state = "failed"
-		} else if wanted != "" && actual == wanted {
+		case wanted != "" && actual == wanted:
 			state = "loaded"
 		}
-		ready.Store(state == "loaded")
-		status := map[string]string{"desiredRevision": wanted, "loadedRevision": actual, "state": state, "error": lastError, "observedAt": time.Now().UTC().Format(time.RFC3339), "podUID": podUID}
+		reported := lastError
+		if reported == "" {
+			reported = envoyErr
+		}
+		status := map[string]string{"desiredRevision": wanted, "loadedRevision": actual, "state": state, "error": reported, "observedAt": time.Now().UTC().Format(time.RFC3339), "podUID": podUID}
 		b, _ := json.Marshal(status)
 		patch, _ := json.Marshal(map[string]any{"metadata": map[string]any{"uid": podUID, "annotations": map[string]string{"workspace.bocom.io/egress-status": string(b)}}})
 		patchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -199,19 +220,28 @@ func run(dir string, initOnly bool) error {
 		if _, err := k.CoreV1().Pods(ns).Patch(patchCtx, podName, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
 			log.Printf("Status report failed: %v", err)
 		}
+		return state
 	}
-	apply()
-	observe()
+	sync := func(changed bool) {
+		state := observe()
+		for deadline := time.Now().Add(postWritePollFor); changed && state != "loaded" && time.Now().Before(deadline); {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(postWritePollEvery):
+			}
+			state = observe()
+		}
+	}
+	sync(apply())
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-changes:
-			apply()
-			observe()
+			sync(apply())
 		case <-ticker.C:
-			apply()
-			observe()
+			sync(apply())
 		}
 	}
 }

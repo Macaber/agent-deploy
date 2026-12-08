@@ -1,4 +1,4 @@
-# Infrastructure bundle only. Fill production placeholders (DNS, protected CIDRs, proxy node) before apply.
+# Infrastructure bundle only. Fill production placeholders (DNS, protected CIDRs) before apply.
 # Offline route without a registry: keep local image tags unchanged; all imagePullPolicy are IfNotPresent.
 # Business policy initialization is intentionally separate: use kubectl create.
 # Unified egress configuration is stored in the operator namespace.
@@ -12,6 +12,12 @@ rules:
   resources: ["configmaps"]
   resourceNames: ["workspace-egress-config", "workspace-egress-history"]
   verbs: ["get", "update"]
+# Save-time precheck of direct rules against the protected inventory
+# reads the same boundary ConfigMap the Operator uses.
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["workspace-egress-boundary"]
+  verbs: ["get"]
 # Kubernetes RBAC cannot restrict create by resourceName.
 - apiGroups: [""]
   resources: ["configmaps"]
@@ -180,11 +186,25 @@ spec:
       labels:
         app.kubernetes.io/name: workspace-egress
     spec:
-      # Fill the production node or replace with the reviewed production scheduling policy.
+      # Schedule only onto the nodes labelled for the proxy (three per cluster,
+      # matching the three-node test environment). Label them before apply:
+      #   kubectl label nodes <n1> <n2> <n3> workspace.bocom.io/egress-node=true
       nodeSelector:
-        kubernetes.io/hostname: __PRODUCTION_NODE_NAME__
+        workspace.bocom.io/egress-node: "true"
       serviceAccountName: workspace-egress
       automountServiceAccountToken: false
+      # Under allowlist every HTTP/HTTPS egress of every Workspace traverses
+      # this Service: the two replicas must not share a node, or node
+      # maintenance is a fleet-wide outage. Requires the images on at
+      # least two candidate nodes; a co-located replica stays Pending
+      # instead of silently doubling the blast radius.
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: workspace-egress
+            topologyKey: kubernetes.io/hostname
       securityContext:
         fsGroup: 102
         seccompProfile:
@@ -204,7 +224,7 @@ spec:
             drop: [ALL]
             add: [NET_ADMIN]
       - name: initialize-config
-        image: api-server:v1.0.41
+        image: api-server:v1.0.44
         command: ["/egress-sync"]
         imagePullPolicy: IfNotPresent
         args: ["--init"]
@@ -242,13 +262,13 @@ spec:
           containerPort: 3128
         resources:
           requests: {cpu: 100m, memory: 128Mi}
-          limits: {cpu: "2", memory: 512Mi}
+          limits: {cpu: "2", memory: 1Gi}
         volumeMounts:
         - name: dynamic
           mountPath: /var/lib/envoy
           readOnly: true
       - name: sync
-        image: api-server:v1.0.41
+        image: api-server:v1.0.44
         command: ["/egress-sync"]
         imagePullPolicy: IfNotPresent
         securityContext:
@@ -318,3 +338,15 @@ spec:
   - name: proxy
     port: 3128
     targetPort: proxy
+---
+# Keep one replica serving during voluntary disruptions (node drains).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: workspace-egress
+  namespace: agent-deploy-system
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: workspace-egress

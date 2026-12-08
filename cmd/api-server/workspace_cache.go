@@ -242,7 +242,9 @@ func workspaceItemsEqual(a, b workspaceItem) bool {
 		a.CPU != b.CPU ||
 		a.Memory != b.Memory ||
 		a.Endpoint != b.Endpoint ||
-		a.HealthPath != b.HealthPath {
+		a.HealthPath != b.HealthPath ||
+		a.Stopped != b.Stopped ||
+		a.Deleting != b.Deleting {
 		return false
 	}
 	if a.StartedAt == nil && b.StartedAt == nil {
@@ -701,6 +703,8 @@ func toWorkspaceItem(ws *aiv1alpha1.Workspace) workspaceItem {
 		// Internal probe inputs (never serialized to clients).
 		Endpoint:   ws.Status.Endpoint,
 		HealthPath: ws.Spec.Runtime.HealthPath,
+		Stopped:    ws.Spec.Stopped,
+		Deleting:   !ws.DeletionTimestamp.IsZero(),
 	}
 }
 

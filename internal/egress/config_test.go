@@ -13,6 +13,9 @@ func TestRejectInvalidRules(t *testing.T) {
 		{Domains: []Domain{{Host: "example.com", Port: 0}}},
 		{Domains: []Domain{{Host: "example.com", Port: 443}, {Host: "example.com", Port: 443}}},
 		{Services: []Service{{Name: "dns", Namespace: "kube-system", Port: 53, Protocol: "UDP"}}},
+		{Services: []Service{{Name: "dns", Namespace: "kube-system", Protocol: "TCP", Port: 53, PodSelector: map[string]string{"k8s app": "kube-dns"}}}},
+		{Services: []Service{{Name: "dns", Namespace: "kube-system", Protocol: "TCP", Port: 53, PodSelector: map[string]string{"k8s-app": "kube dns"}}}},
+		{Services: []Service{{Name: "dns", Namespace: "kube-system", Protocol: "TCP", Port: 53, PodSelector: map[string]string{"": "kube-dns"}}}},
 	}
 	for i, c := range cases {
 		if c.Validate() == nil {

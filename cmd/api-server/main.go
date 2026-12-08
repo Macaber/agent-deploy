@@ -178,7 +178,7 @@ func buildAPIMux(ctx context.Context, k8sClient client.Client, workspaceCache *w
 	mux.HandleFunc("/api/logout", logoutHandler)
 	mux.HandleFunc("/api/auth/check", authCheckHandler)
 	mux.HandleFunc("/api/egress/config", egressConfigHandler(k8sClient))
-	mux.HandleFunc("/api/egress/status", egressStatusHandler(k8sClient))
+	mux.HandleFunc("/api/egress/status", egressStatusHandler(k8sClient, workspaceCache, &egressFleetCache{ttl: 3 * time.Second}))
 	// The workspace APIs are intentionally public and do not require the
 	// session cookie issued by /api/login.
 	mux.HandleFunc("/api/workspaces", workspaceRouter(k8sClient, workspaceCache))
@@ -209,6 +209,10 @@ type workspaceItem struct {
 	// excluded from the JSON contract so the list/get responses stay unchanged.
 	Endpoint   string `json:"-"`
 	HealthPath string `json:"-"`
+	// Stopped / Deleting drive the egress migration view; internal only, like
+	// the probe inputs above.
+	Stopped  bool `json:"-"`
+	Deleting bool `json:"-"`
 }
 
 // getOAValue extracts the OA value from environment variables if present.

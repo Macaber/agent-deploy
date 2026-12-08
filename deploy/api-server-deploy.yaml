@@ -73,7 +73,7 @@ spec:
             app: api-server
       containers:
       - name: api-server
-        image: api-server:v1.0.42 # 建议根据实际私有镜像仓库重命名，如 myharbor.local/library/api-server:v1.0.42
+        image: api-server:v1.0.44 # 建议根据实际私有镜像仓库重命名，如 myharbor.local/library/api-server:v1.0.44
         imagePullPolicy: IfNotPresent
         ports:
         - containerPort: 3000
@@ -191,6 +191,12 @@ rules:
   resources: ["configmaps"]
   resourceNames: ["workspace-egress-config", "workspace-egress-history"]
   verbs: ["get", "update"]
+# Save-time precheck of direct rules against the protected inventory
+# reads the same boundary ConfigMap the Operator uses.
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["workspace-egress-boundary"]
+  verbs: ["get"]
 # Kubernetes RBAC cannot restrict create by resourceName.
 - apiGroups: [""]
   resources: ["configmaps"]

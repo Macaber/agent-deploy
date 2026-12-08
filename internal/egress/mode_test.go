@@ -43,7 +43,7 @@ func TestUnsupportedModeCannotProduceAllowlistDataPlane(t *testing.T) {
 		if _, err := c.Routes(); err != nil {
 			t.Fatalf("%s cannot keep old proxy Pods served during rollout: %v", mode, err)
 		}
-		if _, err := c.WorkspacePolicy("work", "system", []string{"10.0.0.0/8"}); err == nil {
+		if _, err := c.WorkspacePolicy("work", "system", []string{"10.0.0.0/8"}, nil); err == nil {
 			t.Fatalf("%s falsely produced strict policy", mode)
 		}
 	}

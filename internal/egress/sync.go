@@ -39,36 +39,57 @@ func ReplaceRoutes(path string, c Config) error {
 }
 
 // LoadedRevision inspects the active named RDS resource, not an arbitrary
-// occurrence of version_info or a filesystem write acknowledgement.
+// occurrence of version_info or a filesystem write acknowledgement. It returns
+// the version Envoy is actually serving together with any rejection of a newer
+// update: a rejected update leaves the previous version active, and callers
+// that only need "is the data plane serving something" must not treat that as
+// dead. Both admin shapes are accepted: the full dump nests entries under
+// RoutesConfigDump.dynamic_route_configs, the filtered dump
+// (?resource=dynamic_route_configs) flattens them into configs[] entries typed
+// RoutesConfigDump.DynamicRouteConfig.
 func LoadedRevision(data []byte) (string, error) {
+	type entry struct {
+		Version string `json:"version_info"`
+		Route   struct {
+			Name string `json:"name"`
+		} `json:"route_config"`
+		Error json.RawMessage `json:"error_state"`
+	}
 	var dump struct {
 		Configs []struct {
-			Type   string `json:"@type"`
-			Routes []struct {
-				Version string `json:"version_info"`
-				Route   struct {
-					Name string `json:"name"`
-				} `json:"route_config"`
-				Error json.RawMessage `json:"error_state"`
-			} `json:"dynamic_route_configs"`
+			// Embedded entry lets encoding/json promote the flattened fields.
+			entry
+			Type   string  `json:"@type"`
+			Nested []entry `json:"dynamic_route_configs"`
 		} `json:"configs"`
 	}
 	if err := json.Unmarshal(data, &dump); err != nil {
 		return "", err
 	}
+	resolve := func(e entry) (string, error, bool) {
+		if e.Route.Name != "egress" {
+			return "", nil, false
+		}
+		if len(e.Error) > 0 && string(e.Error) != "null" {
+			return e.Version, fmt.Errorf("Envoy rejected route configuration: %s", e.Error), true
+		}
+		if e.Version == "" {
+			return "", fmt.Errorf("active route has no version"), true
+		}
+		return e.Version, nil, true
+	}
 	for _, c := range dump.Configs {
-		if c.Type != "type.googleapis.com/envoy.admin.v3.RoutesConfigDump" {
+		switch c.Type {
+		case "", "type.googleapis.com/envoy.admin.v3.RoutesConfigDump", "type.googleapis.com/envoy.admin.v3.RoutesConfigDump.DynamicRouteConfig":
+		default:
 			continue
 		}
-		for _, r := range c.Routes {
-			if r.Route.Name == "egress" {
-				if len(r.Error) > 0 && string(r.Error) != "null" {
-					return "", fmt.Errorf("Envoy rejected route configuration: %s", r.Error)
-				}
-				if r.Version == "" {
-					return "", fmt.Errorf("active route has no version")
-				}
-				return r.Version, nil
+		if v, err, ok := resolve(c.entry); ok {
+			return v, err
+		}
+		for _, e := range c.Nested {
+			if v, err, ok := resolve(e); ok {
+				return v, err
 			}
 		}
 	}

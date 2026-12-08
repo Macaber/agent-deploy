@@ -605,16 +605,27 @@ kubectl -n agent-deploy-system delete deployment/workspace-egress service/worksp
 
 | | ① 代理边界 DNS<br>（11-20 已配） | ② 白名单 DNS 放行规则<br>（切换前在页面配） |
 | --- | --- | --- |
-| 配在哪 | `workspace-egress-boundary` 的 `EGRESS_DNS_SERVERS` | `policy.json` 的 IP 类条目 |
+| 配在哪 | `workspace-egress-boundary` 的 `EGRESS_DNS_SERVERS` | `policy.json` 的**必要基础服务规则**（`services`）条目；仅 NodeLocal DNS 场景例外用 IP 规则，见第 3 点 |
 | 管谁 | **代理自己**：Envoy 解析白名单域名用哪个 DNS；guard 放行 Envoy→该地址:53 | **Workspace Pod 自己**：Pod 发出的 DNS 查询本身是出站连接，allowlist 默认全拒，不放行则连代理的 `.svc` 域名都解析不出来 |
 | 谁执行 | guard（iptables） | NetworkPolicy（Calico） |
 
-②的硬性格式（代码 MigrationCheck 强制，`internal/egress/preflight.go:11-36`）：**同一 DNS 目标必须同时配 TCP 53 和 UDP 53 两条**，缺任一协议切 allowlist 时会被拒绝迁移。例如：
+②的硬性格式（代码 MigrationCheck 强制，`internal/egress/preflight.go:11-36`）：**同一 DNS 目标必须同时配 TCP 53 和 UDP 53 两条**，缺任一协议切 allowlist 时会被拒绝迁移。标准 CoreDNS **填在页面"必要基础服务规则"板块（按标签选 CoreDNS Pod），不要填成 IP 规则**：
 
+| 名称 | 命名空间 | Pod 标签 | 协议 | 端口 |
+| --- | --- | --- | --- | --- |
+| dns-tcp | kube-system | `k8s-app=kube-dns` | TCP | 53 |
+| dns-udp | kube-system | `k8s-app=kube-dns` | UDP | 53 |
+
+对应 `policy.json`：
+
+```json
+"services": [
+  {"name": "dns-tcp", "namespace": "kube-system", "podSelector": {"k8s-app": "kube-dns"}, "protocol": "TCP", "port": 53},
+  {"name": "dns-udp", "namespace": "kube-system", "podSelector": {"k8s-app": "kube-dns"}, "protocol": "UDP", "port": 53}
+]
 ```
-10.243.0.10/32  TCP  53
-10.243.0.10/32  UDP  53
-```
+
+> ⚠️ **不要把 DNS 配成 IP 规则 `10.243.0.10/32`**，两道坎都过不去：① 该地址落在保护网段 `10.243.0.0/16` 内，Operator 生成策略时直接报 `direct rule 10.243.0.10/32 targets protected addresses`，所有 Workspace 迁移卡在 pending、切不过去；② 页面保存只做语法校验，不拦这种冲突，要等切模式才暴露，页面也只显示 pending 不显示原因。另外 Calico 对 Service ClusterIP 的策略匹配发生在 DNAT 之后（看的是 CoreDNS Pod IP，不是 10.243.0.10），按标签选 Pod 才放得通。**也不要为了绕开它把 Service 网段从保护清单里拿掉**——那会让 Workspace 能直连集群内任意 Service。
 
 **2. 先配好业务规则再切，不能拿空白名单切**
 
@@ -627,8 +638,8 @@ kubectl -n agent-deploy-system delete deployment/workspace-egress service/worksp
 kubectl -n kube-system get daemonset node-local-dns --ignore-not-found
 ```
 
-- 无 NodeLocal（NotFound）→ DNS 就是 kube-dns ClusterIP，①② 都用这个地址（① 在 11-20 已填，核对一致即可）。
-- **有 NodeLocal** → Pod 的 resolv.conf 实际指向节点本地 link-local 地址（常见 `169.254.20.10`），不是 kube-dns ClusterIP。②必须放行 Pod 实际使用的地址（按 Pod 内 `cat /etc/resolv.conf` 核实）；①建议同址。⚠️ link-local 地址与保护 CIDR/iptables 内置段的交互需先与开发确认再切，不要自行其是。
+- 无 NodeLocal（NotFound）→ DNS 就是 kube-dns ClusterIP。① 用这个地址（11-20 已填，核对一致即可）；② 按第 1 点填"必要基础服务规则"（标签选 CoreDNS Pod，**不是**填 ClusterIP 的 IP 规则）。切换前核对标签和端口与所填一致：`kubectl -n kube-system get pods -l k8s-app=kube-dns` 能列出 CoreDNS Pod；`kubectl -n kube-system get deploy coredns -o jsonpath='{.spec.template.spec.containers[0].ports}'` 端口含 53。若端口不是 53（如 5353），**先找开发确认**——MigrationCheck 写死校验 53。
+- **有 NodeLocal** → Pod 的 resolv.conf 实际指向节点本地 link-local 地址（常见 `169.254.20.10`），不是 kube-dns ClusterIP。这种场景 ② 才用 **IP 规则**放行 Pod 实际使用的地址（按 Pod 内 `cat /etc/resolv.conf` 核实，TCP+UDP 各一条；该地址不在保护网段内，不会被拒）；①建议同址。⚠️ link-local 地址与保护 CIDR/iptables 内置段的交互需先与开发确认再切，不要自行其是。
 
 **4. 代理全部副本就绪且已加载当前版本**（MigrationCheck 一并强制；切换前页面确认无 pending）。
 

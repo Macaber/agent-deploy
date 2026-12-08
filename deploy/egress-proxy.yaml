@@ -54,6 +54,18 @@ spec:
     spec:
       serviceAccountName: workspace-egress
       automountServiceAccountToken: false
+      # Under allowlist every HTTP/HTTPS egress of every Workspace traverses
+      # this Service: the two replicas must not share a node, or node
+      # maintenance is a fleet-wide outage. Requires the images on at
+      # least two candidate nodes; a co-located replica stays Pending
+      # instead of silently doubling the blast radius.
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: workspace-egress
+            topologyKey: kubernetes.io/hostname
       securityContext:
         fsGroup: 102
         seccompProfile:
@@ -111,7 +123,7 @@ spec:
           containerPort: 3128
         resources:
           requests: {cpu: 100m, memory: 128Mi}
-          limits: {cpu: "2", memory: 512Mi}
+          limits: {cpu: "2", memory: 1Gi}
         volumeMounts:
         - name: dynamic
           mountPath: /var/lib/envoy
@@ -187,3 +199,15 @@ spec:
   - name: proxy
     port: 3128
     targetPort: proxy
+---
+# Keep one replica serving during voluntary disruptions (node drains).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: workspace-egress
+  namespace: agent-deploy-system
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: workspace-egress

@@ -71,6 +71,105 @@ func TestStreamingRoutesDisableIdleCutoff(t *testing.T) {
 	}
 }
 
+// CONNECT authority matching must follow virtual-host semantics
+// (case-insensitive) so mixed-case clients are forwarded, not 404'd. A port-less
+// CONNECT is rejected by Envoy's HCM (400) before routing, so no route is
+// emitted for it even for port-80 rules.
+func TestConnectAuthorityMatchIsCaseInsensitive(t *testing.T) {
+	c := Config{Domains: []Domain{{Host: "model.example.com", Port: 443}, {Host: "plain.example.com", Port: 80}}}
+	b, err := c.Routes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshot struct {
+		Resources []struct {
+			Hosts []struct {
+				Domains []string `json:"domains"`
+				Routes  []struct {
+					Match struct {
+						Connect *struct{} `json:"connect_matcher"`
+						Headers []struct {
+							Name   string `json:"name"`
+							String struct {
+								Exact      string `json:"exact"`
+								IgnoreCase *bool  `json:"ignore_case"`
+							} `json:"string_match"`
+						} `json:"headers"`
+					} `json:"match"`
+					Route map[string]any `json:"route"`
+				} `json:"routes"`
+			} `json:"virtual_hosts"`
+		} `json:"resources"`
+	}
+	if err := json.Unmarshal(b, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	hosts := snapshot.Resources[0].Hosts
+	connectAuthorities := func(host int) []string {
+		var out []string
+		for _, r := range hosts[host].Routes {
+			if r.Match.Connect == nil || r.Route == nil {
+				continue
+			}
+			h := r.Match.Headers[0]
+			if h.Name != ":authority" || h.String.IgnoreCase == nil || !*h.String.IgnoreCase {
+				t.Fatalf("authority match for %v is case-sensitive: %+v", hosts[host].Domains, h)
+			}
+			out = append(out, h.String.Exact)
+		}
+		return out
+	}
+	if got := connectAuthorities(0); len(got) != 1 || got[0] != "model.example.com:443" {
+		t.Fatalf("443 rule CONNECT routes: %v", got)
+	}
+	if got := connectAuthorities(1); len(got) != 1 || got[0] != "plain.example.com:80" {
+		t.Fatalf("80 rule CONNECT routes: %v", got)
+	}
+}
+
+// Envoy's per-cluster defaults (1024 connections) are a 503 cliff for
+// long-lived CONNECT tunnels, and without keepalive a peer that vanishes
+// without FIN/RST pins an upstream connection forever.
+func TestBootstrapClusterHasCircuitBreakersAndKeepalive(t *testing.T) {
+	b, err := Bootstrap("node", "/var/lib/envoy/routes.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bootstrap struct {
+		Static struct {
+			Clusters []struct {
+				Name            string `json:"name"`
+				CircuitBreakers struct {
+					Thresholds []struct {
+						MaxConnections     int `json:"max_connections"`
+						MaxPendingRequests int `json:"max_pending_requests"`
+						MaxRequests        int `json:"max_requests"`
+					} `json:"thresholds"`
+				} `json:"circuit_breakers"`
+				Upstream struct {
+					TCPKeepalive struct {
+						KeepaliveTime     int `json:"keepalive_time"`
+						KeepaliveInterval int `json:"keepalive_interval"`
+					} `json:"tcp_keepalive"`
+				} `json:"upstream_connection_options"`
+			} `json:"clusters"`
+		} `json:"static_resources"`
+	}
+	if err := json.Unmarshal(b, &bootstrap); err != nil {
+		t.Fatal(err)
+	}
+	if len(bootstrap.Static.Clusters) != 1 || bootstrap.Static.Clusters[0].Name != "forward" {
+		t.Fatal("unexpected clusters")
+	}
+	c := bootstrap.Static.Clusters[0]
+	if len(c.CircuitBreakers.Thresholds) != 1 || c.CircuitBreakers.Thresholds[0].MaxConnections != maxProxyConnections || c.CircuitBreakers.Thresholds[0].MaxRequests != maxProxyConnections {
+		t.Fatalf("circuit breakers not raised: %+v", c.CircuitBreakers)
+	}
+	if c.Upstream.TCPKeepalive.KeepaliveTime == 0 || c.Upstream.TCPKeepalive.KeepaliveInterval == 0 {
+		t.Fatal("tcp keepalive not configured")
+	}
+}
+
 // Envoy deduplicates identical RouteConfiguration resources even when the RDS
 // envelope version changes. Non-domain edits must change the resource as well.
 func TestRoutesRevisionChangesResourceForDirectRuleEdits(t *testing.T) {

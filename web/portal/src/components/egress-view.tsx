@@ -48,13 +48,28 @@ type Replica = {
 
 type SyncStatus = {
   pendingWorkspaces?: string[];
+  pendingCount?: number;
+  pendingTruncated?: boolean;
   revision: string;
+  targetMode?: string;
   proxyState: string;
   desiredReplicas: number;
   replicas: Replica[];
   policyState: string;
   migrationState: string;
 };
+
+// The status endpoint lists Deployments and Pods cluster-wide; poll fast only
+// while a migration is actually in progress, slowly otherwise.
+const ACTIVE_POLL_MS = 5000;
+const IDLE_POLL_MS = 15000;
+
+function pollInterval(status: SyncStatus | null): number {
+  if (!status) return ACTIVE_POLL_MS;
+  return status.targetMode === 'allowlist' || status.migrationState === 'pending'
+    ? ACTIVE_POLL_MS
+    : IDLE_POLL_MS;
+}
 
 const STATE_LABEL: Record<string, string> = {
   loaded: '已加载',
@@ -178,6 +193,7 @@ export function EgressView() {
     }
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
+    let last: SyncStatus | null = null;
     const controller = new AbortController();
 
     async function refresh() {
@@ -189,6 +205,7 @@ export function EgressView() {
         if (response.status === 401) window.dispatchEvent(new CustomEvent('bw:unauthorized'));
         if (!response.ok) throw new Error(await response.text());
         const status = (await response.json()) as SyncStatus;
+        last = status;
         if (!stopped) {
           setSyncStatus(status);
           setStatusError('');
@@ -199,7 +216,7 @@ export function EgressView() {
           setStatusError(String(e));
         }
       } finally {
-        if (!stopped) timer = setTimeout(() => void refresh(), 5000);
+        if (!stopped) timer = setTimeout(() => void refresh(), pollInterval(last));
       }
     }
 
@@ -570,10 +587,16 @@ export function EgressView() {
                   </div>
                 )}
 
-                {syncStatus.pendingWorkspaces && syncStatus.pendingWorkspaces.length > 0 && (
+                {(syncStatus.pendingCount ?? syncStatus.pendingWorkspaces?.length ?? 0) > 0 && (
                   <div className="rounded-lg border border-warning/25 bg-warning/8 p-3 text-xs text-warning">
-                    <p className="font-medium">待完成迁移的 Workspace：</p>
-                    <p className="mt-1 font-mono">{syncStatus.pendingWorkspaces.join('、')}</p>
+                    <p className="font-medium">
+                      待完成迁移的 Workspace（共 {syncStatus.pendingCount ?? syncStatus.pendingWorkspaces?.length ?? 0} 个
+                      {syncStatus.pendingTruncated
+                        ? `，仅列出前 ${syncStatus.pendingWorkspaces?.length ?? 0} 个`
+                        : ''}
+                      ）
+                    </p>
+                    <p className="mt-1 font-mono">{(syncStatus.pendingWorkspaces ?? []).join('、')}</p>
                   </div>
                 )}
               </>

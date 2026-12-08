@@ -133,14 +133,18 @@ type WorkspaceReconciler struct {
 	UnifiedGatewayNamespaces map[string]struct{}
 	// backfillStartedAtOnce ensures historical Workspaces missing StartedAt are backfilled only once on startup.
 	backfillStartedAtOnce sync.Once
-	// migrationCleanupDone caches namespaces whose legacy-egress cleanup has
-	// fully converged (no Pods or Deployment templates carry the old migration
-	// labels and the legacy policies are gone). Re-checking used to run on
+	// migrationCleanupDone records, per namespace, the egress mode whose policy
+	// cleanup last converged (no Pods or Deployment templates carry the other
+	// modes' labels and their policies are gone). Re-checking used to run on
 	// every Workspace reconcile and listed every Pod and Deployment in the
 	// namespace; the marker turns that into at most one confirmation scan per
-	// namespace per process. Losing the marker on restart is safe: the scan is
-	// idempotent and simply re-converges.
+	// namespace per mode change. Losing the marker on restart is safe: the scan
+	// is idempotent and simply re-converges.
 	migrationCleanupDone sync.Map
+	// proxyCheck memoizes the last successful proxy-revision check for a short
+	// TTL so a mode switch does not turn into one uncached read pair per
+	// Running Workspace (see requireLoadedProxy).
+	proxyCheck proxyCheckCache
 }
 
 // +kubebuilder:rbac:groups=ai.example.com,resources=workspaces,verbs=get;list;watch;create;update;patch;delete
@@ -1277,6 +1281,20 @@ func buildWorkspaceVolumesAndMounts(ws *aiv1alpha1.Workspace, pvcName string) ([
 	return volumes, volumeMounts, sharedVolumeMap, configMapVolumeMap
 }
 
+// initContainerProxyEnvironment gives init containers the same proxy variables
+// as the main container once the Pod is migrated. Init containers share the
+// Pod's strict NetworkPolicy; without the proxy an init step that fetches from
+// the Internet is blocked instead of routed.
+func initContainerProxyEnvironment(ics []corev1.Container, migrateEgress bool) []corev1.Container {
+	if !migrateEgress {
+		return ics
+	}
+	for i := range ics {
+		ics[i].Env = proxyEnvironment(ics[i].Env)
+	}
+	return ics
+}
+
 func buildWorkspaceInitContainers(
 	ws *aiv1alpha1.Workspace,
 	volumes []corev1.Volume,
@@ -1396,6 +1414,7 @@ func (r *WorkspaceReconciler) buildDesiredDeploymentSpec(
 
 	volumes, volumeMounts, sharedVolumeMap, configMapVolumeMap := buildWorkspaceVolumesAndMounts(ws, pvcName)
 	initContainers, volumes := buildWorkspaceInitContainers(ws, volumes, sharedVolumeMap, configMapVolumeMap)
+	initContainers = initContainerProxyEnvironment(initContainers, migrateEgress)
 
 	selectorLabels := buildSelectorLabels(ws)
 	labels := buildWorkspaceLabels(ws)
@@ -2157,11 +2176,15 @@ func (r *WorkspaceReconciler) maybeDeleteSharedNetworkPolicy(ctx context.Context
 		continueToken = wsList.Continue
 	}
 
-	sharedNetpol := &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: sharedNetpolName, Namespace: namespace},
-	}
-	if err := r.Delete(ctx, sharedNetpol); err != nil && !apierrors.IsNotFound(err) {
-		return err
+	// The strict policy's ingress-only companion is namespace-scoped as well
+	// and has no owner; it goes with the shared template.
+	for _, name := range []string{sharedNetpolName, sharedIngressPolicyName} {
+		sharedNetpol := &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		}
+		if err := r.Delete(ctx, sharedNetpol); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
 	}
 	return nil
 }

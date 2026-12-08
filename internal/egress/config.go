@@ -10,12 +10,31 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const ConfigMapName = "workspace-egress-config"
 const ConfigKey = "policy.json"
 const MigrationLabel = "workspace.bocom.io/egress-version"
 const MigrationVersion = "envoy-v1"
+
+// BoundaryConfigMapName holds the proxy/Operator infrastructure inventory;
+// BoundaryProtectedKey is the comma-separated protected CIDR list inside it.
+const BoundaryConfigMapName = "workspace-egress-boundary"
+const BoundaryProtectedKey = "EGRESS_PROTECTED_CIDRS"
+
+// ParseProtectedCIDRs splits the boundary inventory (ConfigMap value or
+// Operator env) into trimmed, non-empty entries.
+func ParseProtectedCIDRs(raw string) []string {
+	out := []string{}
+	for _, s := range strings.Split(raw, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
 
 type IP struct {
 	CIDR     string `json:"cidr"`
@@ -121,6 +140,16 @@ func (c Config) Validate() error {
 	for _, r := range c.Services {
 		if r.Name == "" || !dnsLabel.MatchString(r.Namespace) || len(r.PodSelector) == 0 {
 			return fmt.Errorf("base service requires name, namespace and nonempty pod selector")
+		}
+		// Reject selectors Kubernetes itself would refuse, so a typo fails at
+		// save time instead of breaking every NetworkPolicy upsert later.
+		for k, v := range r.PodSelector {
+			if errs := validation.IsQualifiedName(k); len(errs) > 0 {
+				return fmt.Errorf("base service %s: invalid pod selector key %q: %s", r.Name, k, errs[0])
+			}
+			if errs := validation.IsValidLabelValue(v); len(errs) > 0 {
+				return fmt.Errorf("base service %s: invalid pod selector value %q: %s", r.Name, v, errs[0])
+			}
 		}
 		b, _ := json.Marshal(r.PodSelector)
 		if err := check(fmt.Sprintf("service:%s:%s:%s:%d", r.Namespace, b, r.Protocol, r.Port), r.Port, r.Protocol); err != nil {

@@ -10,6 +10,10 @@ import (
 
 type object = map[string]any
 
+// maxProxyConnections sizes the forward cluster per replica. Tune with a load
+// test before raising further; the proxy memory limit must grow with it.
+const maxProxyConnections = 16384
+
 // Routes emits a single filesystem RDS snapshot. Only authorized authorities
 // have forwarding routes; the catch-all is a local denial. Ports are never
 // stripped from authority matching. CONNECT has no path and needs its own match.
@@ -18,15 +22,24 @@ func (c Config) Routes() ([]byte, error) {
 		return nil, err
 	}
 	hosts := []any{}
+	// Virtual-host domain matching is case-insensitive; the per-route authority
+	// match must be too, or a mixed-case CONNECT (Go and Python clients keep the
+	// caller's spelling) falls through every route to a 404 instead of being
+	// forwarded or counted as a denial.
+	authorityHeader := func(authority string) any {
+		return object{"name": ":authority", "string_match": object{"exact": authority, "ignore_case": true}}
+	}
+	connectRoute := func(authority string) object {
+		return object{"match": object{"connect_matcher": object{}, "headers": []any{authorityHeader(authority)}}, "route": object{"cluster": "forward", "timeout": "0s", "idle_timeout": "0s", "upgrade_configs": []any{object{"upgrade_type": "CONNECT", "connect_config": object{}}}}}
+	}
 	for i, r := range c.Domains {
 		authority := fmt.Sprintf("%s:%d", r.Host, r.Port)
 		domains := []string{authority}
 		if r.Port == 80 {
 			domains = append(domains, r.Host)
 		}
-		connect := object{"match": object{"connect_matcher": object{}, "headers": []any{object{"name": ":authority", "string_match": object{"exact": authority}}}}, "route": object{"cluster": "forward", "timeout": "0s", "idle_timeout": "0s", "upgrade_configs": []any{object{"upgrade_type": "CONNECT", "connect_config": object{}}}}}
 		plain := object{"match": object{"prefix": "/", "headers": []any{object{"name": ":method", "string_match": object{"exact": "CONNECT"}, "invert_match": true}}}, "route": object{"cluster": "forward", "timeout": "0s", "idle_timeout": "0s"}}
-		hosts = append(hosts, object{"name": fmt.Sprintf("allow_%d", i), "domains": domains, "routes": []any{connect, plain}})
+		hosts = append(hosts, object{"name": fmt.Sprintf("allow_%d", i), "domains": domains, "routes": []any{connectRoute(authority), plain}})
 	}
 	// IPv4 TCP rules authorize literal destinations only. Never resolve a
 	// domain here: an unlisted domain must not inherit permission from its IP.
@@ -75,7 +88,15 @@ func Bootstrap(nodeID, dynamicPath string) ([]byte, error) {
 		"admin":           object{"address": object{"socket_address": object{"address": "127.0.0.1", "port_value": 9901}}},
 		"static_resources": object{
 			"listeners": []any{object{"name": "proxy", "address": object{"socket_address": object{"address": "0.0.0.0", "port_value": 3128}}, "filter_chains": []any{object{"filters": []any{object{"name": "envoy.filters.network.http_connection_manager", "typed_config": hcm}}}}}},
-			"clusters":  []any{object{"name": "forward", "connect_timeout": "10s", "lb_policy": "CLUSTER_PROVIDED", "cluster_type": object{"name": "envoy.clusters.dynamic_forward_proxy", "typed_config": object{"@type": "type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig", "dns_cache_config": cache}}}},
+			"clusters": []any{object{"name": "forward", "connect_timeout": "10s", "lb_policy": "CLUSTER_PROVIDED",
+				// Envoy defaults cap one replica at 1024 upstream connections and
+				// every CONNECT tunnel holds one for its whole life, which is a
+				// 503 cliff far below the Running-Workspace target.
+				"circuit_breakers": object{"thresholds": []any{object{"max_connections": maxProxyConnections, "max_pending_requests": maxProxyConnections, "max_requests": maxProxyConnections}}},
+				// Reap tunnels whose peer vanished without FIN/RST. Route timeouts
+				// stay at 0s so legitimately idle streams are never cut.
+				"upstream_connection_options": object{"tcp_keepalive": object{"keepalive_time": 300, "keepalive_interval": 60, "keepalive_probes": 4}},
+				"cluster_type":                object{"name": "envoy.clusters.dynamic_forward_proxy", "typed_config": object{"@type": "type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig", "dns_cache_config": cache}}}},
 		},
 	}, "", "  ")
 }
