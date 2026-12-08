@@ -1027,8 +1027,10 @@ func getCanaryHeader() string {
 // contract is unchanged — same 500ms cadence, same 30s deadline, same status codes and JSON
 // bodies. A cache miss (CR created moments ago and the ADD event has not landed yet, or it
 // was just deleted) falls back to a direct read, preserving the original error semantics.
+const defaultWorkspacePollTimeout = 30 * time.Second
+
 func pollWorkspaceRunning(ctx context.Context, c client.Client, wc *workspaceCache, w http.ResponseWriter, userID, wsName, namespace, timeoutMsg string) {
-	timeoutDuration := 30 * time.Second
+	timeoutDuration := defaultWorkspacePollTimeout
 	if envTimeout := os.Getenv("WORKSPACE_POLL_TIMEOUT"); envTimeout != "" {
 		if d, err := time.ParseDuration(envTimeout); err == nil {
 			timeoutDuration = d
