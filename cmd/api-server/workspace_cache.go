@@ -760,10 +760,12 @@ func stripWorkspaceForCache(obj any) (any, error) {
 // process itself never issues full unpaginated Lists) and returns once the
 // initial LIST has been materialized. The informers keep running in the
 // background until ctx is cancelled.
+const workspaceCacheResyncPeriod = 15 * time.Minute
+
 func startWorkspaceCache(ctx context.Context, cfg *rest.Config, scheme *runtime.Scheme) (*workspaceCache, error) {
 	// Periodic resync acts as a self-healing safety net; 15m avoids frequent
 	// 50,000-object callbacks while upsert skips unchanged items.
-	resync := 15 * time.Minute
+	resync := workspaceCacheResyncPeriod
 	crCache, err := cache.New(cfg, cache.Options{
 		Scheme:           scheme,
 		SyncPeriod:       &resync,
