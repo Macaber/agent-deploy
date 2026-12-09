@@ -10,37 +10,54 @@
 
 ## 1. 整体架构与流量拓扑
 
-系统各组件的协同关系与请求流量流向如下：
+系统分为**控制面**（生命周期管理）与**数据面**（业务访问，不经过 API-Server），核心组件关系如下：
 
 ```mermaid
-graph TD
-    Client[开发人员浏览器] -->|1. 访问 IP/Path| ExtNginx[外部 Nginx 代理]
-    ExtNginx -->|2. 重写 Host Header & 转发| K8sIngress[Ingress-Nginx Controller]
-    
-    UI[Launcher 网页 / Web Portal] -->|3. 创建/停止/唤醒请求| APIServer[API-Server 网关]
-    APIServer -->|4. 调用 Client-Go 控制 CR| K8sAPI[K8s API Server]
-    
-    Operator[Workspace Operator] -->|5. 监听并调和 CR 状态| K8sAPI
-    
-    subgraph K8s 内部集群
-        K8sIngress -->|6. 流量负载| K8sSvc[Workspace Service]
-        K8sSvc -->|7. 穿透到主端口| WorkspacePod[Workspace Container]
-        
-        Operator -->|创建 / 管理| WorkspacePod
-        Operator -->|创建静态 PV/PVC| WorkspacePVC[Workspace PVC]
-        
-        WorkspacePVC -->|8. 静态绑定子路径 /workspaces/ws-name| OSSPV[OSS CSI 静态 PV]
-        OSSPV -->|9. Attach 时创建 FUSE Pod| FusePod[ossfs FUSE Pod]
-        FusePod -->|10. ossfs 1.0 读写| OSSBucket[OSS Bucket]
-        NodePlugin[csi-plugin-oss 节点插件] -->|bind-mount 挂载点| WorkspacePod
+flowchart TD
+    User["用户 / 前端"]
+
+    subgraph K8s["Kubernetes 集群"]
+        subgraph Control["控制面（生命周期管理）"]
+            APIServer["API-Server\n平台管理网关"]
+            WS["Workspace CR\n工作空间声明"]
+            Operator["Workspace Operator\n监听并调和"]
+        end
+
+        subgraph Data["数据面（业务访问，不经 API-Server）"]
+            Ingress["Ingress\n统一入口（经 workspace-gateway）"]
+            Pod["Workspace Pod\n用户开发环境"]
+        end
+
+        subgraph Storage["持久化存储（Workspace 删除后保留）"]
+            PVC["PVC\n存储声明"]
+            PV["静态 PV\n映射 OSS 子路径"]
+        end
     end
+
+    OSS[("OSS 对象存储\n/workspaces/{ws}")]
+
+    User -->|"创建 / 启停 / 唤醒"| APIServer
+    APIServer -->|"读写 CR（经 K8s API）"| WS
+    Operator <-->|"监听并更新状态"| WS
+    Operator -->|"编排 Deployment"| Pod
+    Operator -->|"创建"| PVC
+    Operator -->|"创建"| PV
+
+    User -->|"访问开发环境 HTTP/WS"| Ingress
+    Ingress -->|"按 Host 路由转发"| Pod
+
+    Pod -->|"挂载 /workspace"| PVC
+    PVC -->|"静态绑定"| PV
+    PV -->|"CSI / ossfs 读写"| OSS
 ```
+
+> 详细链路拆解见：[入站网络流量路径](network_flow_external_to_pod.md)（外层 Nginx / 泛域名 Ingress / `workspace-gateway`）、[OSS 存储架构](oss_storage_architecture.md)（CSI 控制面 / 节点插件 / ossfs FUSE Pod）。
 
 ---
 
 ## 2. 核心组件作用与职责解析
 
-整个部署方案由 **CRD 与 Operator**、**Ingress 网关**、**OSS CSI 存储层（ossfs 1.0）** 以及 **API-Server** 四大板块构成，它们各司其职、紧密配合：
+整个部署方案由 **CRD 与 Operator**、**Ingress 与统一入口网关（workspace-gateway）**、**OSS CSI 存储层（ossfs 1.0）** 以及 **API-Server** 四大板块构成，它们各司其职、紧密配合：
 
 ### 🧬 (1) CRD (自定义资源) 与 Workspace Operator
 
@@ -48,19 +65,19 @@ graph TD
 * **核心作用**：**整个工作空间生命周期的“大脑”与执行引擎。**
 * **具体职责**：
   * **资源状态监听**：不断轮询监听 K8s 集群中 Workspace 实例的创建、修改和删除事件。
-  * **子资源编排（一键拉起）**：根据 Workspace 的声明规格，自动创建并管理对应的 `PersistentVolumeClaim`（持久化卷）、`Deployment`（计算负载）、`Service`（内网暴露）和 `Ingress`（外部路由）；计算与网络子资源建立 **Owner Reference（所有者引用）** 确保级联删除，而存储卷（PVC/PV）不绑定 Owner Reference，Workspace 删除后数据与卷对象持久保留。
+  * **子资源编排（一键拉起）**：根据 Workspace 的声明规格，自动创建并管理对应的 `PersistentVolumeClaim`（持久化卷）、`Deployment`（计算负载）和 `Service`（为网关提供 EndpointSlice 后端发现）。在当前默认的统一入口网关模式下（`--disable-per-workspace-ingress=true --unified-gateway-namespaces=bocomwork`），Operator **跳过为每个 Workspace 创建独立 `Ingress`**（仅非统一网关命名空间或关闭开关时走旧模式创建 `<ws>-ingress`）。计算与网络子资源建立 **Owner Reference（所有者引用）** 确保级联删除，而存储卷（PVC/PV）不绑定 Owner Reference，Workspace 删除后数据与卷对象持久保留。
   * **OSS 静态卷自动创建**：当 `spec.storage.storageClass`（或集群默认存储类）命中 OSS 时，Operator 直接创建静态 PV（名称 `<workspace>-pv`，子路径 `/workspaces/<workspace-name>`，`ReadWriteMany`，`reclaimPolicy: Retain`），再创建精确绑定该 PV 的 PVC（`<workspace>-pvc`）。SC 中的 `bucket` / `url` / `otherOpts` / `fuseType` / `sigVersion` / `region` / Secret 引用会被透传到 PV。非 root 运行（`--default-run-as-user`）要求 `otherOpts` 含 `uid=<UID>,gid=<UID>`，operator 仅对满足该条件的 OSS PV 切换非 root，详见 `docs/runbooks/workspace-nonroot-migration.md`。
   * **会话超时自动休眠（`idleTimeout`）**：以 `Status.LastActiveTime` 为起点计时（创建/API 唤醒/从非 Running 进入 Running 时更新），**不是**根据 Ingress 实时流量判断“是否有人在用”。超过 `idleTimeout` 后 Operator 将 Deployment 副本缩至 `0`，状态为 `Sleeping`。唤醒需通过 API（更新 `lastActiveTime`）或将 `stopped` 置回 false 后由控制器拉起。
   * **副本管理**：Deployment 的 `replicas` 始终由 Operator 根据 `stopped` / `idleTimeout` 写入，无需额外扩缩容组件。
 
-### 🌐 (2) Ingress (网关路由层)
+### 🌐 (2) Ingress 与统一入口网关（workspace-gateway）
 
-* **组件构成**：`ingress-nginx-controller`（基于 Nginx 的 Kubernetes 官方网关控制器）。
-* **核心作用**：**南北向流量入口与二级域名路由转发。**
+* **组件构成**：`ingress-nginx-controller` + 单条静态泛域名规则 `workspace-unified-wildcard-ingress`（`*.bocomcode`）+ `workspace-gateway`（`agent-deploy-system` 命名空间，4 副本）。
+* **核心作用**：**南北向统一流量入口与按 Host 的动态路由转发。**
 * **具体职责**：
-  * **端口绑定与网络透传**：以 Service NodePort `:32080`/`:32443`（Pod 网络）运行，流量可从全集群任意节点进入（方案 B，外层 Nginx upstream 指向全集群节点 `:32080`），实现高性能、可漂移的流量接入。
-  * **动态域名解析**：当 Operator 决定启动一个工作空间时，会为其自动创建一个 Ingress 路由规则。Ingress 监听请求的 `Host` 头（如 `ws-dev-user01.bocomwork`），根据域名将流量精确分发到对应用户的 `Service` 上。
-  * **长连接（WebSocket）支持**：为开发环境的网页终端（Terminal）、代码热编译等提供持久的、低延迟的 WebSockets 双向通道代理。
+  * **端口绑定与网络透传**：`ingress-nginx-controller` 以 Service NodePort `:32080`/`:32443`（Pod 网络）运行，流量可从全集群任意节点进入（方案 B，外层 Nginx upstream 指向全集群节点 `:32080`），实现高性能、可漂移的流量接入。
+  * **泛域名统一路由（零 reload）**：`ingress-nginx` 只需维护一条静态泛域名规则 `*.bocomcode`，将所有工作空间流量统一转给 `workspace-gateway`，新 Workspace 启停不再触发 `ingress-nginx` 配置重载。`workspace-gateway` 通过 Watch `Workspace` 与 `EndpointSlice` 在内存中维护路由表，按请求 `Host`（如 `ws-user01.bocomcode`）直接转发到对应的 Ready Pod IP；存量未清理的 `<ws>-ingress`（精确匹配优先于泛域名）仍保持兼容，并可通过 `workspace-gateway-cleanup` 平滑迁移或回滚。
+  * **长连接（WebSocket / SSE）支持**：`ingress-nginx` 与 `workspace-gateway` 全程透传 WebSocket 与 SSE 流式响应，为网页终端（Terminal）、Agent 实时输出与代码热编译提供低延迟双向通道。
 
 ### 💾 (3) OSS 存储层：CSI 驱动 + ossfs 1.0（当前唯一生产方案）
 
@@ -81,12 +98,12 @@ graph TD
 
 ### 🔌 (4) API-Server (轻量级网关)
 
-* **组件构成**：一个独立编译部署 of Go Web 服务，挂载了专用的 ServiceAccount `api-server-sa`。
+* **组件构成**：一个独立编译部署的 Go Web 服务，挂载了专用的 ServiceAccount `api-server-sa`。
 * **核心作用**：**前端 Portal 与 Kubernetes 底层集群之间的通信桥梁。**
 * **具体职责**：
-  * **屏蔽集群复杂度**：对外（面向网页 Launcher 或三方平台）提供简洁 of HTTP RESTful 接口（创建、唤醒、停止、查询状态），避免外部系统直接使用复杂的 Kubernetes 证书和 SDK。
+  * **屏蔽集群复杂度**：对外（面向网页 Launcher 或三方平台）提供简洁的 HTTP RESTful 接口（创建、唤醒、停止、查询状态），避免外部系统直接使用复杂的 Kubernetes 证书和 SDK。
   * **用户身份与参数映射**：接收 HTTP 请求中的自定义参数（如自定义镜像、环境变量、挂载路径 `volumeMounts`、容器入口 `command`、容器后置脚本 `postStartScript` 以及调度命名空间 `namespace`），并在校验后组装成标准的 K8s CR 结构体提交给集群。
-  * **状态轮询与阻塞等待**：在拉起或唤醒时，提供阻塞机制（90 秒超时），API-Server 会在后台监听 Pod 是否 Ready，并在容器完全可以提供服务时才向请求端返回成功状态，确保极佳的用户体验。
+  * **状态轮询与阻塞等待**：在拉起或唤醒时，提供阻塞机制（默认 30 秒超时，可通过 `WORKSPACE_POLL_TIMEOUT` 调整），API-Server 会在后台监听 Pod 是否 Ready，并在容器完全可以提供服务时才向请求端返回成功状态，确保极佳的用户体验。
 
 ---
 
@@ -95,21 +112,20 @@ graph TD
 我们以一个典型的**创建工作空间**过程，展示各组件的协同配合：
 
 ```text
- 1. 外部请求 -> API-Server (带参数 {"userId": "user1", "namespace": "dev-ns", "port": 1234})
+ 1. 外部请求 -> API-Server (带参数 {"userId": "user1", "namespace": "bocomwork", "port": 1234})
  2. API-Server -> 在 K8s 对应命名空间创建名为 "ws-user1" 的 Workspace 自定义对象
  3. Operator (监听到事件) -> 开始调和：
     a. 创建静态 PV ws-user1-pv（path=/workspaces/ws-user1，RWX，Retain）并创建 PVC ws-user1-pvc 精确绑定
     b. 创建 Deployment (注入用户指定的镜像、端口 1234、挂载参数及 postStart 脚本，/workspace 使用子路径 workspace)
-    c. 创建 Service (暴露 Deployment 的 http 端口)
-    d. 创建 Ingress (绑定域名 ws-user1.bocomwork Service 80 端口)
+    c. 创建 Service (供 EndpointSlice 暴露 Ready Pod 端点；统一入口网关模式下跳过单 Workspace Ingress)
  4. Pod 调度到节点 -> kubelet 发起 Attach：
     a. csi-controller-oss 在目标节点 ack-csi-fuse 命名空间创建 FUSE Pod
     b. FUSE Pod 内 ossfs 1.0 挂载 bucket:/workspaces/ws-user1 到宿主机挂载点
     c. csi-plugin-oss 执行 NodePublish，把挂载点 bind-mount 到 Pod 卷目录
  5. Pod 启动成功 -> 运行后置脚本 (postStartScript) -> 容器服务就绪 (处于 Running)
- 6. Ingress Controller 刷新配置 -> 将 http://ws-user1.bocomwork 接入后端 Pod
- 7. API-Server 轮询检测到 Workspace 状态变为 Running -> 向外部返回 "http://ws-user1.bocomwork" 访问入口
- 8. 开发人员通过配置了 Cookie 转发的外部 Nginx 访问 IP/bocomwork/ws/user1/ -> 开始愉快编码
+ 6. workspace-gateway 监听到 Workspace 与 EndpointSlice 就绪 -> 内存路由表即时生效（无需 Ingress reload）
+ 7. API-Server 轮询检测到 Workspace 状态变为 Running -> 向外部返回 "http://ws-user1.bocomcode" 访问入口
+ 8. 开发人员经外部 Nginx 访问 IP/bocomwork/ws/user1/ -> 改写 Host=ws-user1.bocomcode 命中静态泛域名 Ingress -> workspace-gateway 直达目标 Pod
 ```
 
 > 停止/休眠链路是上述流程的逆过程：副本缩至 0 → NodeUnpublish 触发 ossfs flush → Controller 删除该卷的 FUSE Pod → PVC/PV 保留（Retain），OSS 数据不动。写入/关闭的时序风险与缓解建议见 [oss_storage_architecture.md](oss_storage_architecture.md)。
