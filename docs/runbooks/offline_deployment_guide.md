@@ -568,7 +568,7 @@ Operator 会据此自动创建以下资源（**无需手工创建**）：
 2. **准备集群边界清单**：复制 `deploy/production-egress/egress-boundary.old.yaml` 为该集群一份（如 `egress-boundary.<集群>.yaml`），填 `workspace-egress-boundary` ConfigMap 的两个值：
      * `EGRESS_DNS_SERVERS`：集群内 CoreDNS / 上游 DNS 的明确 IPv4 地址（逗号分隔）；
      * `EGRESS_PROTECTED_CIDRS`：集群 Pod CIDR、Service CIDR、所有节点管理 IP（/32）及内网管理网段（逗号分隔），`egress-guard` 和 Operator 共用此清单。
-   * `egress-install.yaml` 两集群通用、无需改；代理只调度到打了 `workspace.bocom.io/egress-node=true` 标签的节点（至少 3 个，见 261211 投产手册步骤 3b）。
+   * `egress-install.yaml` 两集群通用、无需改；代理落在 3 个 master 上（master 没有 control-plane/master 角色标签时，给它们打 `workspace.bocom.io/egress-node=true`，见 261211 投产手册步骤 3b）。
    * 按实际镜像源在 `egress-install.yaml` 里调整 `egress-guard`、`api-server`（`/egress-sync`）和 `envoyproxy/envoy` 的镜像地址。
 
 3. **初始化默认出站策略（仅首次安装使用 `kubectl create`）**：

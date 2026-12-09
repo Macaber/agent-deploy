@@ -180,21 +180,38 @@ spec:
       labels:
         app.kubernetes.io/name: workspace-egress
     spec:
-      # No nodeSelector (Option B): scheduler spreads the 2 replicas freely.
-      # ALL candidate nodes must have the tars imported before apply.
+      # The proxy targets exactly three nodes per cluster (nodeAffinity below); ALL of them
+      # must have the tars imported before apply.
       serviceAccountName: workspace-egress
       automountServiceAccountToken: false
-      # Schedule only onto the nodes labelled for the proxy (three per cluster,
-      # matching the three-node test environment). Label them before apply:
-      #   kubectl label nodes <n1> <n2> <n3> workspace.bocom.io/egress-node=true
-      nodeSelector:
-        workspace.bocom.io/egress-node: "true"
+      # Target nodes (three per cluster): the control-plane nodes when the cluster
+      # labels them (node-role.kubernetes.io/control-plane or .../master), otherwise
+      # nodes labelled for the proxy. Masters without a role label need one label:
+      #   kubectl label nodes <m1> <m2> <m3> workspace.bocom.io/egress-node=true
+      tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+      - key: node-role.kubernetes.io/master
+        operator: Exists
       # Under allowlist every HTTP/HTTPS egress of every Workspace traverses
       # this Service: the two replicas must not share a node, or node
       # maintenance is a fleet-wide outage. Requires the images on at
       # least two candidate nodes; a co-located replica stays Pending
       # instead of silently doubling the blast radius.
       affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: node-role.kubernetes.io/control-plane
+                operator: Exists
+            - matchExpressions:
+              - key: node-role.kubernetes.io/master
+                operator: Exists
+            - matchExpressions:
+              - key: workspace.bocom.io/egress-node
+                operator: In
+                values: ["true"]
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
           - labelSelector:
