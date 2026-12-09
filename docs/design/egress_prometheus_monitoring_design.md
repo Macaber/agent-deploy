@@ -1,34 +1,39 @@
-# 出站白名单监控接入方案（评审稿）：代理指标、被拒绝目标排名与全量明细
+# 出站白名单监控接入方案（修订实施稿 · v2）
 
-> **用途**：方案评审与实施指导。评审通过后按 §8 清单实施；投产手册（`v1.0.47`）在 UAT 验收后另起。  
-> **代码基线**：`main @ 0fea92f`（出站白名单已双集群投产，见 [`egress-production-runbook.md`](../runbooks/releases/egress-production-runbook.md)）。**实施分支**：`feat/egress-prometheus-metrics`。  
-> **验证基线**：生产同款 `envoyproxy/envoy:v1.40.2` 本地容器实测（结论见附录 A，未实测项在 §9 单列）。  
+> **用途**：评审定稿与**AI/开发直接实施指导**。所有指标定义、日志轮转算法、粘性基数控制、跨副本分页合并、告警表达式、文件修改顺序与验证用例均已敲定，**实施时请严格遵守 §10 禁令清单，不要擅自改动数据结构或跳过真实 Envoy 容器验证**。  
+> **代码基线**：`feat/egress-prometheus-metrics @ b118765`（已含 allowlist 评审修复 `167478a` + HTTP URL 级白名单 `b118765`；Envoy 内存上限已为 `1Gi`，代理与 `api-server` 共用镜像 tag 见当前 YAML，投产前按发布脚本核对）。  
+> **验证基线**：生产同款 `envoyproxy/envoy:v1.40.2` 本地容器实测（结论见附录 A）。  
 > **核心原则**：**不改 Envoy 镜像、不改白名单判定逻辑、不新增任何网络放行**；只"加观测"。
+
+> **v2 修订摘要（相比初稿的关键修正）**：
+> 1. **Prometheus Counter 单调性修复**：将"动态 Top-200 淘汰"改为**启动重放选 Top-K + 运行期粘性槽位（Sticky Export Set）+ 单调 `__others__`**，彻底杜绝 Counter 回退造成的假尖峰与 TSDB 序列抖动（§3.2）。
+> 2. **日志轮转竞态修复**：移除"截断后写回尾巴"的竞态方案，改为优先 **`rename` + `POST /reopen_logs`**（零丢行/零拷贝），降级路径仅把尾巴直接解析入表与归档、绝不写回 `access.log`（§3.1）；启动重放在 `:9903` 开放前完成，避免重放中途被抓产生假尖峰（§3.3）。
+> 3. **跨副本合并分页 & Pod IP 映射修复**：`api-server` 改为先拉各副本全量匹配项、合并排序后再分页；复用现有 `egressFleetCache` 做 Pod IP 映射并校验 `Pod.Status.StartTime <= lastSeen` 防止 IP 复用张冠李戴（§5.3）。
+> 4. **口径与配置对齐最新代码**：补齐 `http_url` 规则计数；修正 `allowed/denied/local_error` 与 CONNECT 隧道时长口径；为 `Service/workspace-egress` 补 `metadata.labels`（否则 ServiceMonitor 匹配不到）；`sync` 容器内存提至 `384Mi` + `GOMEMLIMIT`；告警对齐 `1Gi` Envoy 物理内存并补齐低流量门槛与 `namespace`/`instance` relabel（§4、§6、§7）。
 
 ---
 
-## 〇、一句话总览
+## 〇、一句话总览与观测边界
 
 ```text
 Workspace Pod ──► workspace-egress (Envoy 3128) ──► 外部
                          │
-                         ├─ /stats（127.0.0.1:9901，已有）        ──► 聚合指标：请求量/状态码/连接/字节/时延/DNS/上游失败（精确）
-                         └─ access.log（新增，共享卷，JSON 行）    ──► 被拒绝目标 100% + 异常 100% + 放行 1% 抽样
+                         ├─ /stats?format=json & /stats/prometheus（127.0.0.1:9901，已有）
+                         │        ──► 聚合指标：请求量/状态码/连接/字节/隧道与请求时长/DNS/上游失败（精确）
+                         └─ access.log（新增，共享卷，JSON 行）
+                                  ──► 403 100% + 5xx/异常 100% + 正常放行 1% 抽样
                                                                    │
                                                      egress-sync 容器内新增 exporter（Go，复用现有 sidecar）
                                                                    │
                       ┌────────────────────────────────────────────┼──────────────────────────────────────┐
                       ▼                                            ▼                                      ▼
           Prometheus 抓 :9903/metrics                  磁盘：归档日志保留 N 天                  门户「被拒绝访问详情」
-          只导出 Top-N 排名（基数受控）                   （access-YYYYMMDD-NNN.log）             api-server 聚合两个副本
-          → 独立 Grafana 看板                           内存：有界聚合表（启动时从日志重建）     搜索 / 分页 / 看全部
+          粘性槽位 Top-K + 单调 __others__              （access-YYYYMMDD-NNN.log）             api-server 聚合两副本后分页
+          → 独立 Grafana 看板                           内存：有界详情表 + 粘性 Counter          搜索 / 分页 / 看全部
 ```
 
-**三个关键决策（详见后文）**：
-
-1. **拒绝地址只能来自访问日志**：Envoy 1.40.2 不产出 per-vhost / per-route 统计（实测），而"拒绝"是单个 catch-all 虚拟主机，`/stats` 里只有一个总数、没有地址。
-2. **内存有界、磁盘留痕**：内存里只保留一张**有上限的聚合表**（默认 10,000 个目标，超出折叠进 `__others__` 桶）；原始日志按天/按大小**轮转归档并保留 7 天**，exporter 重启时从归档重建，不丢历史。
-3. **Prometheus 只拿排名，门户看全部**：Top-N 累计计数进 Prometheus 画排名；全量明细留在代理副本本地，由 api-server 聚合后给门户展示。
+> **重要观测边界（必须在看板与门户页顶部明示）**：  
+> 本方案**仅观测经由 Envoy 代理的流量**（HTTP / HTTPS / HTTP URL 级规则）。Workspace 内绕过 `HTTP_PROXY` 直接发包而被 Calico NetworkPolicy 丢弃的流量（裸 TCP/UDP/SSH/无视代理的程序）**不经过 Envoy，不在此统计范围内**。"被拒为 0"不等于没有数据包被 NetworkPolicy 丢弃。
 
 ---
 
@@ -40,20 +45,18 @@ Workspace Pod ──► workspace-egress (Envoy 3128) ──► 外部
 | :--- | :--- | :--- |
 | operator（manager） | `workspace_egress_broadcast_enqueued_total`、`workspace_egress_proxy_check_errors_total`（[`internal/controller/metrics.go`](../../internal/controller/metrics.go)） | 只看得到"配置广播"和"就绪校验"，看不到数据面 |
 | workspace-egress（Envoy ×2 副本） | 仅 `127.0.0.1:9901` admin（loopback，Service 不暴露） | **零 Prometheus 指标**：不知道经过了多少请求、拒绝了多少、拒绝的是哪些地址、哪个工作空间在撞白名单 |
-| egress-sync（sidecar） | `127.0.0.1:9902/ready`（readiness 探针） | 每 5s 已在拉 `config_dump`，但结果只写回 Pod 注解 |
+| egress-sync（sidecar） | `127.0.0.1:9902/ready`（只看 Envoy 存活且加载了任意有效版本）；每 5s 拉 `?resource=dynamic_route_configs` 写 Pod 注解 | 未暴露 Prometheus 指标与拒绝明细 |
 
-管理员今天要回答"哪些外部地址被拦了、拦了多少"，只能 `kubectl logs` 看 Envoy 标准日志或逐个复现。
-
-### 1.2 目标（对应用户需求）
+### 1.2 目标
 
 | # | 需求 | 本方案落点 |
 | :--- | :--- | :--- |
-| 1 | 出站白名单接入 Prometheus | 代理指标经 egress-sync exporter 暴露，Prometheus Agent 新增 `workspace-egress` job |
-| 2 | 单独放一起 | 新建独立看板 `Workspace Egress - 出站白名单代理监控`（`uid: workspace-egress`），Operator 看板只保留一个跳转 |
-| 3 | 指标要详细 | §4 共 ~35 个指标：流量/状态码/连接/字节/时延/上游失败/DNS/路由热更新/拒绝明细/exporter 自身 |
-| 4 | 监控被拒绝的地址 | `workspace_egress_denied_total{host}` + 按来源 IP / 按方法拆分 |
-| 5 | 被拒绝的多了做排名 | 看板 Top-10 曲线 + Top-50 表格；Prometheus 侧只导出 Top-200（基数上限，可配） |
-| 6 | 查看详情时看全部 | 看板表格行 → 跳门户详情页（默认 Top 50，点「查看全部」展开分页）；数据来自磁盘归档 + 内存聚合表，不占 Prometheus |
+| 1 | 出站白名单接入 Prometheus | 代理指标经 `egress-sync` exporter（`:9903/metrics`）暴露，Prometheus Agent 新增 `workspace-egress` job |
+| 2 | 单独放一起 | 新建独立看板 `Workspace Egress - 出站白名单代理监控`（`uid: workspace-egress`），Operator 看板只保留折叠入口 |
+| 3 | 指标详细且口径严谨 | §4 共 ~35 个指标：流量/结果/状态码/连接/字节/时长/上游失败/DNS/路由热更新/拒绝明细/策略规则数/exporter 自身 |
+| 4 | 监控被拒绝的地址 | `workspace_egress_denied_total{host}` + 按来源 IP / 按方法拆分（含域名、IP 与 `httpURLs` 本地 403） |
+| 5 | 被拒绝的多了做排名 | 看板 Top-10 曲线 + Top-50 表格；Prometheus 侧粘性槽位上限（默认 200）严格控基数且单调不减 |
+| 6 | 查看详情时看全部 | 看板表格行 → 跳门户详情页（默认 Top 50，点「查看全部」分页/搜索/排序）；全量来自代理本地卷 + 内存表，不占 Prometheus |
 
 ---
 
@@ -61,278 +64,338 @@ Workspace Pod ──► workspace-egress (Envoy 3128) ──► 外部
 
 ### 2.1 为什么拒绝地址必须走访问日志
 
-Envoy 的路由生成（[`internal/egress/envoy.go`](../../internal/egress/envoy.go) `Routes()`）把所有**未命中白名单**的请求交给唯一的 `deny` 虚拟主机做 `direct_response 403`。要得到"每个地址被拒了多少次"，有四条候选路径，对比如下：
+Envoy 的路由生成（[`internal/egress/envoy.go`](../../internal/egress/envoy.go) `Routes()`）把所有未命中白名单（以及 `httpURLs` 虚拟主机中未命中路径/方法或尝试 `CONNECT`）的请求都通过 `direct_response: 403` 本地拒绝。Envoy 1.40.2 实测不产出 per-vhost / per-route 统计，`/stats` 里只有拒绝总数、没有目标地址维度。采用 **Envoy 文件访问日志（JSON 行）→ `egress-sync` tailer**，仅依赖 Go 标准库 + 已有 `prometheus/client_golang`，且天然落盘可保留。
 
-| 候选 | 能否得到"按地址"的拒绝计数 | 结论 |
-| :--- | :--- | :--- |
-| A. Envoy `/stats` per-vhost / per-route 统计 | ❌ **1.40.2 实测不产出**（414 条统计里没有任何 `vhost.*`；`RouteAction.stat_prefix` 字段不存在），且 deny 只有一个 vhost，天然没有地址维度 | 不可行 |
-| B. Envoy Lua/Wasm 动态打点（按 host 建 counter） | 可以，但 counter 数量随 host 无界增长，Envoy 自身内存风险；且引入脚本执行面 | 不采用 |
-| C. Envoy gRPC AccessLogService（sync 容器起 gRPC 服务） | 可以，流式、无落盘 | 需引入 gRPC 服务端 + Envoy proto 依赖，镜像与复杂度上升；**不落盘**，不满足"像日志一样保留" | 不采用 |
-| D. **Envoy 文件访问日志（JSON 行）→ sync 容器 tail** | 可以；天然落盘可保留；仅依赖标准库 + 已有的 prometheus client | **采用** |
+### 2.2 共享卷与文件权限
 
-### 2.2 日志写到哪、谁读
+- 新增 `emptyDir` 卷 `access-log`（不设 `sizeLimit`，避免误驱逐双副本，体量由轮转阈值与磁盘上限硬控），Envoy 与 `sync` 及 `initialize-config` 均挂 `/var/log/envoy`。
+- **权限模型（已实测）**：`initialize-config`（UID 102，`/egress-sync --init`）在 Envoy（UID 101）启动前**预建 `/var/log/envoy/access.log` 并 `chmod 0666`**（仅位于 Pod 私有 `emptyDir` 内）；Envoy 以 `O_APPEND` 打开既有文件后权限保持 `102:102 0666`，`sync`（UID 102）拥有目录和文件完整读写/重命名/截断权限。
+- 若异常路径下 `access.log` 被 Envoy 自建为 `101:101 0644`：`sync` 检测到目录/文件不可轮转时，自动**降级为只读不轮转**并累加 `access_log_errors_total{kind="rotate"}`，绝不影响转发。
 
-| 候选 | 结论 |
-| :--- | :--- |
-| 写 `/dev/stdout` | ❌ 容器间不能读对方 stdout（Pod 未开 `shareProcessNamespace`） |
-| 写 Unix domain socket（`unix://`） | ❌ **实测 1.40.2 把 `unix://` 当成字面文件名**，启动即失败 |
-| **写共享 `emptyDir` 卷中的文件** | ✅ 采用。新增 `access-log` 卷，Envoy 与 sync 都挂 `/var/log/envoy` |
+### 2.3 记录范围、字段与隐私防线
 
-**权限模型（已实测）**：Envoy 以 `101:101` 运行，自己新建的日志文件是 `101:101 0644`，sync（`102:102`）**只能读不能轮转**。因此由现有 init 容器（`initialize-config`，`/egress-sync --init`，UID 102）在 Envoy 启动前**预建 `access.log` 并 `chmod 0666`**；Envoy 以追加方式打开既有文件，权限保持 `102:102 0666`（实测），sync 可以读取并截断。
-
-**轮转 = 截断（已实测）**：Envoy 以 `O_APPEND` 持有文件句柄，sync 把文件截断为 0 后，Envoy 下一次写入自动落到新 EOF（偏移 0），不会出现空洞文件。若 sync 降级为只读（文件权限不符），则**只读不轮转**并暴露 `lag_bytes` 告警，绝不影响转发。
-
-### 2.3 记什么、不记什么（隐私与体量）
-
-**过滤规则**（Envoy `or_filter`，实测配置见附录 A.2）：
+**过滤规则**（Envoy `or_filter`，实测结构见附录 A.2）：
 
 | 记录范围 | 比例 | 用途 |
 | :--- | :--- | :--- |
-| `403`（含 Envoy 直拒与上游 403，解析时按 `response_code_details` 区分） | 100% | 被拒绝目标排名（核心） |
-| `≥ 500` | 100% | 上游故障目标排名 |
-| 响应带上游异常 flag：`UC UF URX UH UO UT LH SI DPE UPE OM` | 100% | 连接失败 / DNS 解析失败 / 超时 / 协议错误 |
-| 其余（正常放行） | **1% 抽样**（`runtime_filter.percent_sampled`） | 放行目标排名（估算值，×100），体量极小 |
+| `403`（含 Envoy `direct_response` 拒与上游 403，解析时以 `response_code_details == "direct_response"` 区分白名单拒绝） | 100% | 被拒绝目标排名（核心，含域名、IP 与 `httpURLs` 的 403） |
+| `>= 500` | 100% | 上游故障目标排名 |
+| 响应带上游异常 flag：`UC UF URX UH UO UT LH SI DPE UPE OM` | 100% | 连接失败 / DNS 解析失败 / 超时 / 溢出 / 协议错误 |
+| 其余（正常放行） | **1% 抽样**（`runtime_filter.percent_sampled`，`numerator` 通过 flag `--sample-percent` 可配，默认 1） | 放行目标排名（估算值 ×100），体量可控 |
 
-**不记录**：请求路径与查询串（实测 `path` 字段会把 `?token=...` 原样写出）、`User-Agent`、请求/响应头、Body。只保留以下字段：
+**严禁记录**：完整请求路径与查询串（防 `?token=...` 泄露）、`User-Agent`、`Authorization`、任何请求/响应头、Body。只保留以下 11 个字段：
 
-| 字段 | 来源命令操作符 | 说明 |
+| JSON 字段 | Envoy 命令操作符 | 说明 |
 | :--- | :--- | :--- |
-| `start_time` | `%START_TIME(%Y-%m-%dT%H:%M:%S.%f%z)%` | 请求结束时间 |
-| `method` | `%REQ(:METHOD)%` | CONNECT 隧道也记为 `CONNECT` |
-| `authority` | `%REQ(:AUTHORITY)%` | 目标 `host[:port]`；exporter 规范化补默认端口（HTTP 80 / CONNECT 443）并转小写 |
-| `source_ip` | `%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%` | 发起请求的工作空间 Pod IP（见 §9 待确认 1） |
-| `protocol` | `%PROTOCOL%` | HTTP/1.1、HTTP/2 |
-| `response_code` / `response_code_details` / `response_flags` | 对应操作符 | `direct_response` = Envoy 直拒（白名单拒绝） |
-| `upstream_host` | `%UPSTREAM_HOST%` | 放行请求实际解析到的 IP:port（抽样的放行与异常记录） |
-| `duration_ms` / `bytes_received` / `bytes_sent` | 对应操作符 | 数值型 |
+| `start_time` | `%START_TIME(%Y-%m-%dT%H:%M:%S.%f%z)%` | **请求开始时间** |
+| `method` | `%REQ(:METHOD)%` | 如 `GET`、`POST`、`CONNECT` |
+| `authority` | `%REQ(:AUTHORITY)%` | 目标 `host[:port]`；解析器强制清洗并规范化 |
+| `source_ip` | `%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%` | 发起请求的工作空间 Pod IP（UAT 验证是否被 SNAT） |
+| `protocol` | `%PROTOCOL%` | `HTTP/1.1`、`HTTP/2` 等 |
+| `response_code` | `%RESPONSE_CODE%` | 数值 |
+| `response_code_details` | `%RESPONSE_CODE_DETAILS%` | 精确等于 `"direct_response"` 判定为白名单拒绝 |
+| `response_flags` | `%RESPONSE_FLAGS%` | 字符串（无 flag 时因 `omit_empty_values` 省略或为 `"-"`） |
+| `upstream_host` | `%UPSTREAM_HOST%` | 上游解析到的 `IP:port` |
+| `duration_ms` | `%DURATION%` | 数值型 |
+| `bytes_received` / `bytes_sent` | `%BYTES_RECEIVED%` / `%BYTES_SENT%` | 数值型 |
 
-`omit_empty_values: true`，单行约 250~350 字节。
-
-**体量估算**：以 2 副本、合计 50 req/s 放行为例，1% 抽样 ≈ 0.5 行/s ≈ **13 MB/天**；即使拒绝/异常率达到 10%，约 **150 MB/天**。默认 7 天保留 + 1 GiB 总量上限，占节点临时盘可控。
+**`authority` 规范化与防注入规则（必须在 `internal/egress/accesslog.go` 强制执行）**：
+1. 去除首尾空白；若含任意控制字符（`< 0x20` 或 `0x7f`）或长度超过 255 字节 → 截断/替换非法字符，或将无法解析的畸形值归入 `"__invalid__"`；
+2. 统一转小写；
+3. 解析 `host` 与 `port`（兼容 IPv6 `[::1]:443`、`host:port`、裸 `host`）：
+   - 去掉 host 末尾的根域名点（`api.example.com.` → `api.example.com`）；
+   - 缺失端口时按 `method` 补默认端口：`CONNECT` 补 `:443`，其他补 `:80`；
+   - 缺失 `authority` 归为 `"__empty__"`。
 
 ---
 
-## 三、存储设计：磁盘保留 + 内存有界（回应"会不会撑爆内存"）
+## 三、存储与内存设计：无竞态轮转 + 粘性 Counter + 有界防致盲表
 
-### 3.1 磁盘：轮转与保留
+### 3.1 磁盘轮转与保留（修正后的无竞态算法）
 
-| 项 | 默认值（可配，见 §6.3） | 说明 |
+| 项 | 默认值（flag 可配） | 说明 |
 | :--- | :--- | :--- |
-| 活动文件 | `/var/log/envoy/access.log` | Envoy 追加写；sync 读 |
-| 触发轮转 | 文件 ≥ **32 MiB** 或 **跨天**且非空 | 二者先到先轮 |
-| 归档命名 | `access-YYYYMMDD-NNN.log` | 当天序号递增；内容为原始 JSON 行，可直接 `grep` |
-| 保留策略 | 最近 **7 天** 或归档总量 ≤ **1 GiB**（先到为准，删最旧） | 每次轮转后执行 |
-| 卷 | `emptyDir`（**不设 `sizeLimit`**） | 超过 `sizeLimit` 会触发 Pod 驱逐，风险大于收益；体量由轮转阈值 + 保留策略双重约束 |
+| 活动文件 | `/var/log/envoy/access.log` | Envoy 追加写；`sync` 读 |
+| 轮转触发 | 文件大小 ≥ **32 MiB**，或 **UTC 日期跨天**且文件非空 | 二者先到先轮 |
+| 归档命名 | `access-YYYYMMDD-NNN.log`（UTC 日期，`NNN` 从 `001` 递增） | 原始 JSON 行，可直接 `grep` |
+| 保留策略 | 最近 **7 天（168h）** 且归档总量 ≤ **1 GiB**（先到为准，按文件名删最旧，**绝不删活动文件**） | 每次轮转后执行 |
 
-**轮转过程（无丢行为目标）**：sync 把活动文件读到 EOF（偏移 `O`）→ 把 `[0, O)` 追加写入当天归档 → 若 `O < size`（Envoy 刚好又 flush 了一批），把 `[O, size)` 读入内存 → 截断为 0 → 把这段尾巴写回并把读偏移设为尾巴长度。Envoy 是 `O_APPEND`，后续写入自然接在尾巴之后。理论上仅"截断瞬间恰有一次 flush"会丢一批（Envoy flush 间隔 ≈ 1s，窗口微秒级）。
+**轮转算法（两级策略，严禁把尾巴写回 `access.log`）**：
 
-### 3.2 内存：有界聚合表
+1. **主路径（推荐，`rename` + Envoy `POST /reopen_logs`）**：
+   - 第一步：原子 `os.Rename("/var/log/envoy/access.log", "/var/log/envoy/access-YYYYMMDD-NNN.log")`；
+   - 第二步：新建空 `/var/log/envoy/access.log` 并 `os.Chmod(..., 0666)`；
+   - 第三步：调用 `POST http://127.0.0.1:9901/reopen_logs`（超时 3s），通知 Envoy 关闭旧句柄并打开新 `access.log`；
+   - 第四步：继续从旧偏移 `O` 读取已重命名的归档文件（轮询读完至连续 2 次 250ms 无新字节、最多等 1.5s，接住 Envoy 最后一次缓冲 flush），解析剩余行入表后关闭旧句柄；
+   - 第五步：打开新 `access.log`，读偏移置 `0`，执行过期归档清理，`rotations_total++`。
+   - **优势**：零文件拷贝开销、零截断覆盖竞态、理论上**零丢行**。（实施时在本地 Envoy v1.40.2 容器实测验证 `/reopen_logs` 返回 200 且新日志落入新文件。）
+2. **降级路径（仅当 `/reopen_logs` 返回非 200 时使用）**：
+   - 将当前活动文件 `[0, size)` 读尽，把 `[O, size)` 直接解析入表，将 `[0, size)` 追加到归档文件后，执行 `os.Truncate(access.log, 0)` 并将读偏移置 `0`——**绝不把尾巴写回 `access.log`**。
 
-| 表 | 上限（可配） | 每条目附带 | 估算最坏内存 |
-| :--- | :--- | :--- | :--- |
-| 被拒绝目标表 | **10,000** 个目标 | 累计次数、首/末时间、方法分布（≤8）、来源 IP Top **16**（各带次数）、最近一次上游 IP | ≈ 2 KB/条 → **≤ 20 MB** |
-| 放行抽样表 | 2,000 个目标 | 同上 | ≤ 4 MB |
-| 上游异常表 | 2,000 个目标 | 同上 | ≤ 4 MB |
+### 3.2 内存模型：详情表与 Prometheus 粘性 Counter 解耦（核心修订）
 
-- 超出上限的目标**不再新建条目**，次数累加到 `__others__` 桶，并通过 `workspace_egress_denied_destinations_overflow_total` 暴露——内存永远有硬顶，**最坏 ≈ 28 MB**，典型 < 5 MB。sync 容器当前 `limits 192Mi` 不变。
-- 单行长度上限 64 KiB，超长/非法 JSON 行计入 `access_log_lines_total{result="invalid"}` 后丢弃。
-- 表内计数**只增不减**（删除过期归档不回扣），保证导出给 Prometheus 的是真正的 counter 语义。
+为了同时满足**（1）Prometheus Counter 100% 单调不减、基数硬顶** 与 **（2）门户全量明细防单个失控 Pod 打满致盲**，每个维度表（`denied` / `allowed` / `upstream_errors`）内部维护**两层轻量结构**（共享一把 `sync.RWMutex`）：
 
-### 3.3 重启不丢历史
+#### A. 详情表（供 `/egress/*` 门户 API 查询）
 
-sync 启动后**异步**按文件名顺序扫描全部归档 + 活动文件，重放进聚合表（同样受上限约束），然后开始实时 tail。readiness（`/ready`）不等待重放，代理转发不受影响。重放 1 GiB 约 5~10 秒。
+| 表 | 条目上限（默认） | 单源 IP 新建 host 上限 | 每条目附带 | 估算最坏内存 |
+| :--- | :--- | :--- | :--- | :--- |
+| `denied`（被拒目标） | **10,000** | 2,000（总上限 1/5） | `count`、`firstSeen`、`lastSeen`、`methods`（≤8）、`sources`（Top 16 IP + 次数）、`upstreams`（Top 8） | ≤ 20 MB |
+| `allowed`（放行抽样） | **2,000** | 400 | 同上 | ≤ 4 MB |
+| `upstream_errors`（上游异常） | **2,000** | 400 | 同上 | ≤ 4 MB |
 
-### 3.4 与 Prometheus 的分工
+- **单源防致盲保护**：跟踪每个 `source_ip` 在该表已创建的不同 `host` 数量；若单 `source_ip` 超过配额（或总表已达上限），不再为其新建条目，次数累加到 `__others__` 桶并递增 `overflow_total`。防止单个失控脚本请求 1 万个随机子域名就把全表永久打满。
+- 单行最大 64 KiB，超长或非法 JSON 记入 `access_log_lines_total{result="invalid"}` 后跳过。
 
-| 数据 | 在哪 | 保留 | 用途 |
-| :--- | :--- | :--- | :--- |
-| 聚合指标（请求量、时延、连接…） | Prometheus | Prometheus retention | 趋势、告警 |
-| 被拒绝目标 **Top-200** 累计计数 | Prometheus | Prometheus retention | 排名曲线、任意时间窗 Top-N |
-| 被拒绝目标 **全量** + 每条原始记录 | 代理 Pod 本地卷 | 7 天 / 1 GiB | 门户"看全部"、事后取证 |
+#### B. Prometheus 粘性导出集合（供 `/metrics` 导出，100% 单调不减）
 
-> 注意：`emptyDir` 随 Pod 重建清空，因此代理 Pod 漂移后"看全部"的起点会重置（Prometheus 里的排名历史不受影响）。
+**严禁每次 `/metrics` 抓取时动态取 Top-200 并把其余实时求合进 `__others__`**（否则第 201 名超越第 200 名时 `__others__` 会倒退触发 Prometheus Counter Reset 假尖峰，且新晋 host 丢失晋升前计数）。
+
+改为**粘性槽位算法（Sticky Export Set）**：
+- 为每个高基数 Prometheus Counter 维护独立槽位 map 与单调溢出计数器：
+  - `denied_total{host}`：槽位上限 `--top-hosts`（默认 **200**）
+  - `denied_by_source_total{source_ip}`：槽位上限 **50**
+  - `allowed_sampled_total{host}`：槽位上限 **100**
+  - `upstream_errors_by_host_total{host}`：槽位上限 **100**
+- **启动重放完成后播种（Seed）**：重放完所有历史归档后、启动 `:9903` HTTP 服务前，把详情表中计数最高的 `K` 个 key 一次性写入 `promSlots`（复制当前累计值），其余所有 key 的累计值之和写入 `promOthers`。
+- **运行期实时增量规则**（每条日志事件触发）：
+  ```go
+  if _, ok := t.promSlots[key]; ok {
+      t.promSlots[key]++
+  } else if len(t.promSlots) < t.promCap {
+      t.promSlots[key] = 1 // 一旦进入槽位，进程生命周期内永不淘汰
+  } else {
+      t.promOthers++       // 单调递增，永不回退
+  }
+  ```
+- **导出时**：遍历 `promSlots` 输出对应 Counter，若 `promOthers > 0` 输出 `{label="__others__"} = promOthers`。
+- **效果**：基数严格 `<= promCap + 1`、**任何序列（含 `__others__`）永不倒退、零 TSDB 抖动**；需要精准长尾/任意关键字查询走门户 `/api/egress/denied`。
+
+### 3.3 启动重放与服务启动顺序（防重放假尖峰）
+
+- `egress-sync` 启动顺序：
+  1. 先启动 `:9902/ready` 探针服务与 ConfigMap informer 同步循环（**保证代理转发与 readiness 零延迟**）；
+  2. 在后台 goroutine 中按文件名顺序扫描 `/var/log/envoy/access-*.log` + `access.log` 重放进详情表；
+  3. 重放完成后调用 `SeedPromSlots()` 完成粘性槽位播种；
+  4. **此时再启动 `:9903` HTTP 服务**（暴露 `/metrics`、`/egress/*`、`/healthz`）并进入实时 tail 循环。
+- 这样 Prometheus 绝不会在重放 30% 时抓到半截数据、15 秒后又跳到 100% 而误报突发告警。
 
 ---
 
-## 四、指标清单
+## 四、指标清单（精简严谨版）
 
-统一前缀 `workspace_egress_`；抓取侧统一追加 `pod`、`cluster` 标签；job 名 `workspace-egress`。
+统一前缀 `workspace_egress_`；抓取侧统一追加 `cluster`、`namespace`、`pod`、`instance`（= `pod`）标签；job 名 `workspace-egress`。exporter 使用独立 `prometheus.NewRegistry()`（参照 [`cmd/workspace-gateway/metrics.go`](../../cmd/workspace-gateway/metrics.go)）。
 
-### A. 流量与结果（Envoy `/stats`，精确）
+### A. 流量与结果（来自 Envoy `127.0.0.1:9901/stats?format=json` + `/stats/prometheus` 直方图）
+
+| 指标 | 类型 / 标签 | Envoy 来源 | 含义与口径说明 |
+| :--- | :--- | :--- | :--- |
+| `workspace_egress_requests_total` | Counter `outcome="allowed\|denied\|local_error"` | `denied` = `http.egress.rq_direct_response`；`allowed` = `cluster.forward.upstream_rq_completed`；`local_error` = `max(0, http.egress.downstream_rq_completed - denied - allowed)` | **明确区分**：白名单直拒 / 已转上游 / 本地错误（400/404/408/溢出等，避免把报错混入 allowed）；须在 v1.40.2 本地容器验证 CONNECT 隧道结束时 `upstream_rq_completed` 行为 |
+| `workspace_egress_responses_total` | Counter `status_class="2xx\|3xx\|4xx\|5xx"` | `http.egress.downstream_rq_2xx/3xx/4xx/5xx` | 下游看到的状态码类别（拒绝计入 `4xx`） |
+| `workspace_egress_active_connections` | Gauge | `http.egress.downstream_cx_active` | 当前下游活跃连接 |
+| `workspace_egress_active_upgraded_connections` | Gauge | `http.egress.downstream_cx_upgrades_active` | 当前 CONNECT 隧道数（HTTPS 长连接） |
+| `workspace_egress_connections_total` | Counter | `http.egress.downstream_cx_total` | 累计下游连接 |
+| `workspace_egress_bytes_received_total` / `_sent_total` | Counter | `http.egress.downstream_cx_rx_bytes_total` / `tx_bytes_total` | 下游字节流量 |
+| `workspace_egress_request_duration_seconds` | Histogram | `/stats/prometheus` 中 `http.egress.downstream_rq_time`（ms → s，自定义桶 1ms~5min） | **连接/请求持续时长（含 CONNECT 长连接隧道全程，非单纯代理转发耗时！）** |
+| `workspace_egress_downstream_resets_total` | Counter | `http.egress.downstream_rq_rx_reset` | 客户端中途 reset |
+
+### B. 放行流量的上游健康与路由热更新（来自 Envoy `/stats`）
 
 | 指标 | 类型 / 标签 | Envoy 来源 | 含义 |
 | :--- | :--- | :--- | :--- |
-| `workspace_egress_requests_total` | Counter `outcome="allowed|denied"` | `http.egress.downstream_rq_completed` 与 `http.egress.rq_direct_response` 之差 / 本身 | 完成的请求数；`denied` = 白名单拒绝 |
-| `workspace_egress_responses_total` | Counter `status_class="2xx|4xx|5xx"` | `http.egress.downstream_rq_2xx/4xx/5xx` | 下游看到的状态码类别（拒绝计入 4xx） |
-| `workspace_egress_active_connections` | Gauge | `http.egress.downstream_cx_active` | 当前下游连接 |
-| `workspace_egress_active_upgraded_connections` | Gauge | `http.egress.downstream_cx_upgrades_active` | 当前 CONNECT 隧道数（HTTPS 流量长连接） |
-| `workspace_egress_connections_total` | Counter | `http.egress.downstream_cx_total` | 累计连接 |
-| `workspace_egress_bytes_received_total` / `workspace_egress_bytes_sent_total` | Counter | `downstream_cx_rx_bytes_total` / `tx_bytes_total` | 字节流量 |
-| `workspace_egress_request_duration_seconds` | Histogram | `http.egress.downstream_rq_time`（Envoy 输出为 ms，转秒；自定义桶 1ms~5min） | 请求端到端时延，可算 P50/P95/P99 |
-| `workspace_egress_downstream_resets_total` | Counter | `http.egress.downstream_rq_rx_reset` | 客户端中途断开 |
-
-### B. 放行流量的上游健康（Envoy `/stats`）
-
-| 指标 | 类型 / 标签 | Envoy 来源 | 含义 |
-| :--- | :--- | :--- | :--- |
-| `workspace_egress_upstream_requests_total` | Counter `status_class` | `cluster.forward.upstream_rq_2xx/4xx/5xx` | 上游真实返回（不含拒绝） |
-| `workspace_egress_upstream_duration_seconds` | Histogram | `cluster.forward.upstream_rq_time`（ms→s） | 上游耗时 |
-| `workspace_egress_upstream_connections_total` | Counter | `cluster.forward.upstream_cx_total` | 上游建连 |
-| `workspace_egress_upstream_connection_failures_total` | Counter | `cluster.forward.upstream_cx_connect_fail` | 建连失败（目标不可达 / 被防火墙拦） |
-| `workspace_egress_upstream_connection_timeouts_total` | Counter | `cluster.forward.upstream_cx_connect_timeout` | 建连超时 |
+| `workspace_egress_upstream_requests_total` | Counter `status_class="2xx\|3xx\|4xx\|5xx"` | `cluster.forward.upstream_rq_2xx/3xx/4xx/5xx` | 上游真实返回（不含代理直拒） |
+| `workspace_egress_upstream_duration_seconds` | Histogram | `/stats/prometheus` 中 `cluster.forward.upstream_rq_time`（ms → s） | 上游交互/隧道持续时长 |
+| `workspace_egress_upstream_connections_total` | Counter | `cluster.forward.upstream_cx_total` | 上游累计建连 |
+| `workspace_egress_upstream_connection_failures_total` | Counter | `cluster.forward.upstream_cx_connect_fail` | 上游建连失败（含目标不可达 / `guard` 拦截内网） |
+| `workspace_egress_upstream_connection_timeouts_total` | Counter | `cluster.forward.upstream_cx_connect_timeout` | 上游建连超时 |
 | `workspace_egress_upstream_request_timeouts_total` | Counter | `cluster.forward.upstream_rq_timeout` | 上游请求超时 |
-| `workspace_egress_dns_queries_total` | Counter `result="success|failure|timeout"` | `dns_cache.egress_dns.dns_query_success/failure/timeout` | 白名单域名解析结果 |
-| `workspace_egress_dns_cache_hosts` | Gauge | `dns_cache.egress_dns.num_hosts` | DNS 缓存条目 |
-| `workspace_egress_dns_host_overflows_total` | Counter | `dns_cache.egress_dns.host_overflow` | 缓存容量（1024）打满 |
-| `workspace_egress_route_updates_total` | Counter `result="success|failure|rejected"` | `http.egress.rds.egress.update_success/update_failure/update_rejected` | 热更新结果；`rejected` 说明 Envoy 拒收了新路由 |
-| `workspace_egress_route_last_update_timestamp_seconds` | Gauge | `http.egress.rds.egress.update_time`（ms→s） | 最近一次路由加载时间 |
+| `workspace_egress_upstream_overflow_total` | Counter | `cluster.forward.upstream_rq_pending_overflow` + `upstream_cx_overflow`（分别导出或合并） | 触发 `circuit_breakers`（16384 上限）溢出 |
+| `workspace_egress_dns_queries_total` | Counter `result="success\|failure\|timeout"` | `dns_cache.egress_dns.dns_query_success/failure/timeout` | 白名单域名解析结果 |
+| `workspace_egress_dns_cache_hosts` | Gauge | `dns_cache.egress_dns.num_hosts` | DNS 缓存条目（上限 1024） |
+| `workspace_egress_dns_host_overflows_total` | Counter | `dns_cache.egress_dns.host_overflow` | DNS 缓存打满 |
+| `workspace_egress_route_updates_total` | Counter `result="success\|failure\|rejected"` | `http.egress.rds.egress.update_success/update_failure/update_rejected` | 路由热更新结果；`rejected` 表示 Envoy 拒收 |
+| `workspace_egress_route_last_update_timestamp_seconds` | Gauge | `http.egress.rds.egress.update_time`（ms → s） | 最近一次路由加载 Unix 时间戳 |
 
-### C. 拒绝与异常（访问日志 → 聚合表）
+### C. 拒绝与异常明细（来自访问日志 → 粘性 Counter & tailer）
 
 | 指标 | 类型 / 标签 | 含义 |
 | :--- | :--- | :--- |
-| **`workspace_egress_denied_total{host}`** ⭐ | Counter（有界）| 被拒绝目标累计次数；导出 **Top-200 + `__others__`**；`host` 为规范化 `host:port`。排名用 `topk(10, sum by (host) (increase(...[$__range])))` |
-| `workspace_egress_denied_by_source_total{source_ip}` | Counter（有界，Top-50） | 哪些 Pod 在撞白名单 |
-| `workspace_egress_denied_by_method_total{method}` | Counter | GET / POST / CONNECT / HEAD / PUT / DELETE / PATCH / other |
-| `workspace_egress_denied_destinations` | Gauge | 当前跟踪的不同被拒目标数 |
-| `workspace_egress_denied_destinations_overflow_total` | Counter | 超上限折叠的目标数（>0 说明调大上限或清理长尾） |
-| `workspace_egress_allowed_sampled_total{host}` | Counter（有界，Top-100） | 放行 1% 抽样；估算总量 ×100 |
-| `workspace_egress_upstream_errors_total{reason}` | Counter | `5xx` / `uc` / `uf` / `urx` / `uh` / `other` |
-| `workspace_egress_upstream_errors_by_host_total{host}` | Counter（有界，Top-100） | 放行却失败的目标排名 |
-| `workspace_egress_access_log_lines_total` | Counter `result="parsed|invalid"` | 日志解析情况 |
-| `workspace_egress_access_log_lag_bytes` | Gauge | 已写入但未读取的字节数（tailer 健康度） |
-| `workspace_egress_access_log_disk_bytes` | Gauge | 活动文件 + 归档总大小 |
+| **`workspace_egress_denied_total{host}`** ⭐ | Counter（粘性槽位 Top-200 + `__others__`） | 白名单拒绝累计次数（规范化 `host:port`，含域名、IP 与 `httpURLs` 的 403） |
+| `workspace_egress_denied_by_source_total{source_ip}` | Counter（粘性槽位 Top-50 + `__others__`） | 撞白名单来源 IP 计数 |
+| `workspace_egress_denied_by_method_total{method}` | Counter | `GET` / `POST` / `CONNECT` / `HEAD` / `PUT` / `DELETE` / `PATCH` / `OPTIONS` / `other` |
+| `workspace_egress_denied_destinations` | Gauge | 详情表当前跟踪的不同被拒目标数 |
+| `workspace_egress_denied_destinations_overflow_total` | Counter | 因满表或单源配额超限折叠进 `__others__` 的次数 |
+| `workspace_egress_allowed_sampled_total{host}` | Counter（粘性槽位 Top-100 + `__others__`） | 放行抽样（默认 1%，估算总量需 `× (100 / sample_percent)`） |
+| `workspace_egress_upstream_errors_total{reason}` | Counter | `5xx` / `uc` / `uf` / `urx` / `uh` / `uo` / `ut` / `other` |
+| `workspace_egress_upstream_errors_by_host_total{host}` | Counter（粘性槽位 Top-100 + `__others__`） | 放行却失败的目标排名 |
+| `workspace_egress_access_log_lines_total` | Counter `result="parsed\|invalid"` | 访问日志解析情况 |
+| `workspace_egress_access_log_lag_bytes` | Gauge | 活动文件未读字节数 |
+| `workspace_egress_access_log_disk_bytes` | Gauge | 活动文件 + 全部归档总字节数 |
 | `workspace_egress_access_log_rotations_total` | Counter | 轮转次数 |
-| `workspace_egress_access_log_errors_total` | Counter `kind="open|read|rotate|prune"` | 文件操作失败 |
+| `workspace_egress_access_log_errors_total` | Counter `kind="open\|read\|rotate\|prune"` | 文件/轮转错误（含降级只读） |
 
-### D. 策略同步与 exporter 自身
+### D. 策略同步与进程自身
 
 | 指标 | 类型 / 标签 | 含义 |
 | :--- | :--- | :--- |
-| `workspace_egress_sync_ready` | Gauge | 与 readiness 同口径（1 = Envoy 已加载期望版本） |
-| `workspace_egress_sync_state{state="loaded|syncing|failed"}` | Gauge | 当前态（三选一为 1） |
-| `workspace_egress_policy_info{mode,revision}` | Gauge（info） | 当前期望策略模式与版本哈希 |
-| `workspace_egress_policy_rules{type="domain|ip|service"}` | Gauge | 三类规则条数 |
+| `workspace_egress_sync_ready` | Gauge | **期望策略已加载**（1 = `state == "loaded"`，即 `loadedRevision == desiredRevision` 且无错误；注意与 `:9902/ready` 数据面探针区分） |
+| `workspace_egress_sync_state{state="loaded\|syncing\|failed"}` | Gauge | 三选一为 1 |
+| `workspace_egress_policy_info{mode,revision}` | Gauge（info，固定值 1） | 当前期望策略模式与版本哈希（切换时先删除旧标签组合再置 1，防止多条 info 序列共存！） |
+| `workspace_egress_policy_rules{type="domain\|ip\|service\|http_url"}` | Gauge | 四类规则条数（**已对齐 `b118765` 的 `httpURLs`**） |
 | `workspace_egress_policy_changes_total` | Counter | 观察到的期望版本变化次数 |
-| `workspace_egress_envoy_admin_errors_total` | Counter | 拉取 `/stats` / `config_dump` 失败 |
-| `workspace_egress_envoy_memory_allocated_bytes` / `_heap_bytes` / `_physical_bytes` | Gauge | `server.memory_*`（Envoy limits 512Mi） |
-| `workspace_egress_envoy_uptime_seconds` / `workspace_egress_envoy_live` | Gauge | Envoy 存活 |
-| `go_*` / `process_*` | exporter 自身 | 与 workspace-gateway 同口径 |
+| `workspace_egress_envoy_admin_errors_total` | Counter | 拉取 Envoy `/stats` 或 `config_dump` 失败 |
+| `workspace_egress_envoy_memory_allocated_bytes` / `_heap_bytes` / `_physical_bytes` | Gauge | `server.memory_allocated` / `memory_heap_size` / `memory_physical_size`（Envoy 现 limits 为 **1Gi**） |
+| `workspace_egress_envoy_uptime_seconds` / `workspace_egress_envoy_live` | Gauge | `server.uptime` / `server.live`（数据面存活） |
+| `go_*` / `process_*` | exporter 自身 | `collectors.NewGoCollector()` + `collectors.NewProcessCollector(...)` |
+
+> **关键实现注意（防常见 Bug）**：
+> - Envoy `/stats` 里的 Counter 是累计值，exporter 每次抓取时通过 `prometheus.Collector` 接口的 `Collect(ch chan<- prometheus.Metric)` 用 `prometheus.MustNewConstMetric(..., prometheus.CounterValue, val)` 与 `prometheus.MustNewConstHistogram(...)` **按需构造输出**，不要手动算差值调 `Counter.Add()`！这样代码最简且零漂移。
+> - `workspace_egress_policy_info{mode,revision}` 同样适合在 `Collect()` 里直接按当前状态 `MustNewConstMetric` 输出，天然不会残留旧 `revision` 标签！
 
 ---
 
-## 五、排名与"看全部"的交互
+## 五、看板与门户"看全部"交互设计
 
 ### 5.1 Grafana 看板 `Workspace Egress - 出站白名单代理监控`
 
-文件 `deploy/grafana/dashboards/workspace-egress.json`，`uid: workspace-egress`，变量 `$cluster`、`$pod`（代理副本）、`$portal_url`（门户地址，文本框，供跳转）。
+文件：`deploy/grafana/dashboards/workspace-egress.json`，`uid: workspace-egress`，风格与 [`deploy/grafana/dashboards/workspace-gateway.json`](../../deploy/grafana/dashboards/workspace-gateway.json) 保持一致（使用 `${DS_PROMETHEUS}`，变量 `$cluster`、`$pod`、`$portal_url`）。
 
-| 行 | 面板 |
+| 行 | 面板内容 |
 | :--- | :--- |
-| 1. 总览与副本健康 | stat：就绪副本数（`sync_ready==1`）、总请求 QPS、拒绝 QPS、拒绝率、活跃连接、CONNECT 隧道数、Envoy 内存；table：各副本 `up`/状态/QPS/拒绝/活跃连接/RSS/启动时长 |
-| 2. 流量与结果 | QPS 按 `outcome`；状态码类别；时延 P50/P95/P99；上下行字节速率；活跃连接与隧道 |
-| **3. 被拒绝目标排名** | **Top-10 被拒目标曲线**（`topk(10, sum by (host)(rate(denied_total[$__rate_interval])))`）；**Top-50 表格**（时间窗内 `increase` 次数 / 占比 / 每秒，**行链接跳门户详情** `?egress_denied_host=<host>`）；被拒来源 IP Top-20 表；被拒目标总数 stat；方法分布 |
-| 4. 放行目标与上游健康 | 放行目标 Top-20（抽样 ×100，标注"估算"）；上游异常目标 Top-20；上游异常 `reason` 曲线；建连失败/超时；DNS 成功/失败/超时 |
-| 5. 路由热更新与同步 | `route_updates_total` 按 `result`；最近加载时间；`sync_state`；规则条数；`policy_changes_total` |
+| 顶部说明（Text 面板） | 明确标注观测边界："仅统计经由 Envoy 代理的 HTTP/HTTPS 流量；绕过代理被 NetworkPolicy 丢弃的包不在此列" |
+| 1. 总览与副本健康 | Stat：已加载最新策略副本数（`sync_ready==1`）、总 QPS、拒绝 QPS、拒绝率、活跃连接、CONNECT 隧道数、Envoy 物理内存；Table：各副本 `up`/状态/QPS/拒绝/活跃连接/物理内存/运行时长 |
+| 2. 流量与结果 | QPS 按 `outcome`（`allowed`/`denied`/`local_error`）；状态码类别；**连接/请求持续时长 P50/P95/P99（标注含 CONNECT 隧道）**；上下行字节速率；活跃连接与隧道 |
+| **3. 被拒绝目标排名** | Top-10 被拒目标曲线；Top-50 表格（时间窗 `increase` 次数 / 占比 / QPS，**行链接跳门户** `${portal_url}/?egress_denied_host=${__field.labels.host}`）；撞白名单来源 IP Top-20 表；被拒目标总数 stat；方法分布 |
+| 4. 放行目标与上游健康 | 放行目标 Top-20（抽样 ×100，标注"估算"）；上游异常目标 Top-20；上游异常 `reason` 曲线；建连失败/超时/溢出；DNS 成功/失败/超时与缓存水位 |
+| 5. 路由热更新与策略 | `route_updates_total` 按 `result`；最近加载时间；`sync_state`；四类规则条数（`domain`/`ip`/`service`/`http_url`）；`policy_changes_total` |
 | 6. 日志与 exporter 自身 | `lag_bytes`、磁盘占用、轮转次数、解析失败、溢出计数、sync 进程 RSS/Goroutines |
 
-Operator 看板末尾"统一网关"折叠行旁新增一个折叠行，仅放 4 个核心 stat + 看板链接，不重复建设。
+Operator 看板（`deploy/grafana/dashboards/workspace-operator.json`）末尾新增一个折叠行，放 4 个核心 Stat + 跳转 `workspace-egress` 看板链接。
 
 ### 5.2 门户「全局出站控制」页 → 新增「被拒绝访问详情」卡
 
-- 默认展示 **Top 50**（按次数），每行：目标、次数、占比、最近发生、来源 Top-3（IP → 工作空间名）。
-- 按钮 **「查看全部」**：展开分页表格（每页 100），支持按目标关键字过滤、按次数/最近发生排序、切换"放行（抽样）"/"上游异常"两个视图。
-- 从看板跳转时（`?egress_denied_host=`）自动切到出站控制页并带入过滤条件。
-- 页面明示统计口径："最近 N 天 / 自代理副本最近一次启动起；两个副本合计"。
+- 放在 `web/portal/src/components/egress-view.tsx` 中（同时在 `App.tsx` / `store.ts` 启动时检查 `URLSearchParams`：若存在 `egress_denied_host` 参数，自动切到 `tab = 'egress'` 并带入过滤关键字）。
+- 默认展示 **Top 50**（按次数降序），每行：目标 `host`、累计次数、占比、最近发生时间、来源 Top-3（优先显示有效映射的 `namespace/workspace`，否则显示 IP）。
+- 顶部提示条明确说明统计口径："统计范围：经由代理的 HTTP/HTTPS 流量，最近 7 天 / 自代理副本最近一次启动起，两个副本合计；仅当 Pod 启动早于最近触发时间时才标注当前 Workspace 名称，防止 IP 复用误归因。"
+- 点击「查看全部」展开分页表格（每页 100），支持按目标子串过滤、按 `count` / `recent` 排序、在 **被拒绝 / 放行（抽样）/ 上游异常** 三个视图间切换。
 
-### 5.3 接口
+### 5.3 接口契约与跨副本合并算法（核心修订）
 
-| 接口 | 位置 | 鉴权 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `GET /egress/denied?limit=100&offset=0&sort=count\|recent&host=<子串>` | egress-sync `0.0.0.0:9903` | 无（集群内，同 operator metrics 口径） | 单副本明细 JSON：`{since, overflow, total, items:[{host,count,firstSeen,lastSeen,methods,.sources:[{ip,count}],upstreams:[{ip,count}]}]}` |
-| `GET /egress/allowed`、`GET /egress/upstream-errors` | 同上 | 无 | 同结构（放行抽样 / 上游异常） |
-| `GET /healthz` | 同上 | 无 | 200 |
-| `GET /metrics` | 同上 | 无 | §4 全部指标 |
-| `GET /api/egress/denied?limit&offset&sort&host` | api-server | `requireAuth`（同 `/api/egress/status`） | 列出 `workspace-egress` Pod → 并发请求各副本 `:9903`（3s 超时，失败副本在响应中标注）→ 按 `host` 合并 → 用 Pod 列表把来源 IP 映射为 `namespace/name` → 返回 |
+#### ① `egress-sync` 本地接口（监听 `0.0.0.0:9903`，支持 gzip）
 
-RBAC：api-server 已有 `agent-deploy-system` 命名空间 `pods get/list`（`api-server-egress` Role），**无需新增**。网络：api-server → 代理 Pod IP `:9903` 走集群内；`agent-deploy-system` 约定不装 NetworkPolicy，放通。
+| 接口 | 说明 |
+| :--- | :--- |
+| `GET /metrics` | §4 全部指标 |
+| `GET /healthz` | 返回 `200 ok` |
+| `GET /egress/denied?limit=0&offset=0&sort=count\|recent&host=<子串>` | 返回单副本明细 JSON。**`limit=0` 表示不分页返回全部匹配条目**（供 `api-server` 跨副本准确聚合）；`limit > 0` 时做单副本切片 |
+| `GET /egress/allowed`、`GET /egress/upstream-errors` | 同结构 |
+
+单副本响应 JSON 结构（`internal/egress/destinations.go` 共享类型，前后端严格对齐）：
+```json
+{
+  "pod": "workspace-egress-xxx",
+  "since": "2026-12-08T00:00:00Z",
+  "overflow": 0,
+  "total": 42,
+  "items": [
+    {
+      "host": "api.blocked.example.com:443",
+      "count": 128,
+      "firstSeen": "2026-12-08T01:02:03Z",
+      "lastSeen": "2026-12-08T05:10:00Z",
+      "methods": {"CONNECT": 128},
+      "sources": [{"ip": "10.244.1.23", "count": 128}],
+      "upstreams": []
+    }
+  ]
+}
+```
+
+#### ② `api-server` 聚合接口（`cmd/api-server/egress_denied.go`）
+
+注册 3 条路由（均加 `requireAuth`，复用 `buildAPIMux` 里已创建的同一个 `*egressFleetCache`）：
+- `GET /api/egress/denied?limit=50&offset=0&sort=count|recent&host=<子串>`
+- `GET /api/egress/allowed?...`
+- `GET /api/egress/upstream-errors?...`
+
+**跨副本聚合与分页的唯一正确步骤（严禁把 `offset`/`limit` 透传给副本！）**：
+1. 列出 `agent-deploy-system` 中 `app.kubernetes.io/name=workspace-egress` 且 `DeletionTimestamp == nil && Status.PodIP != ""` 的 Pod；
+2. 并发请求每个副本 `http://<podIP>:9903/egress/<kind>?limit=0&host=<urlEncodedHost>`（HTTP Client **必须显式设置 `Transport: &http.Transport{Proxy: nil}`**，单副本超时 `3s`，失败副本不中断整体响应，而是记录在返回 JSON 的 `replicas` 数组中标 `error`）；
+3. **按 `host` 合并全部成功副本的 `items`**：
+   - `count` 相加；`firstSeen` 取最早；`lastSeen` 取最晚；`methods` 按 key 相加；`sources` 按 `ip` 相加后取 Top 16；`upstreams` 按 `ip` 相加后取 Top 8；`overflow` 相加；
+4. **先全局排序**（`sort=count` 按 `count` 降序、同次数按 `host` 升序；`sort=recent` 按 `lastSeen` 降序、同时间按 `count` 降序），计算 `total = len(merged)`；
+5. **再做分页切片**（`offset`、`limit`，默认 `limit=50`，上限 `500`）；
+6. **只对当前页的 `items` 做来源 IP → Workspace 映射**：
+   - 从共享的 `fleet.load(ctx, k)`（**禁止新写全集群 uncached `List Pods`**！）构建 `ipToPod`；
+   - 对当前页每个 `source`：仅当找到对应 Pod **且 `pod.Status.StartTime != nil && !item.LastSeen.Before(pod.Status.StartTime.Time)`** 时，填充 `workspace: pod.Namespace + "/" + wsName`（优先 `pod.Labels["workspace"]`，否则 `pod.Name`）；否则留空，避免 Pod IP 复用导致误归因！
+7. 返回聚合 JSON：`{since, overflow, total, offset, limit, replicas: [{pod, ok, error}], items: [...]}`。
+
+RBAC 核对：`api-server-sa` 已有 `Role/api-server-egress`（`agent-deploy-system` `pods get/list`）与 `ClusterRole/api-server-clusterrole`（全集群 `pods get/list`），**无需新增 RBAC**。
 
 ---
 
-## 六、部署与网络变更
+## 六、部署与资源变更清单
 
-### 6.1 `workspace-egress` Deployment（四份 YAML 同步：`deploy/egress-proxy.yaml`、`deploy/production-egress/egress-install.{production,old,new}.yaml`）
+以下变更须同步到全部 2 份代理 YAML：**`deploy/egress-proxy.yaml`、`deploy/production-egress/egress-install.yaml`**（12-08 起两集群通用一份）（改动后运行 `go test ./internal/egress -run TestDeployManifestsDecodeIntoAPITypes` 自动校验全部 YAML 的 K8s Schema！）：
 
-```yaml
-      initContainers:
-      - name: initialize-config
-        volumeMounts:
-        - name: dynamic
-          mountPath: /var/lib/envoy
-        - name: access-log            # 新增
-          mountPath: /var/log/envoy
-      containers:
-      - name: envoy
-        ports:
-        - name: proxy
-          containerPort: 3128
-        volumeMounts:
-        - name: dynamic
-          mountPath: /var/lib/envoy
-          readOnly: true
-        - name: access-log            # 新增，读写（只放日志）
-          mountPath: /var/log/envoy
-      - name: sync
-        image: api-server:v1.0.47     # 新镜像（含 exporter）
-        ports:
-        - name: metrics               # 新增
-          containerPort: 9903
-        volumeMounts:
-        - name: dynamic
-          mountPath: /var/lib/envoy
-        - name: access-log            # 新增
-          mountPath: /var/log/envoy
-        - name: api-token
-          ...
-      volumes:
-      - name: dynamic
-        emptyDir: {}
-      - name: access-log              # 新增
-        emptyDir: {}
-```
+1. **`Deployment/workspace-egress`**：
+   - `volumes` 新增 `access-log: { emptyDir: {} }`；
+   - `initContainers[initialize-config]`、`containers[envoy]`、`containers[sync]` 均挂载 `access-log` 到 `/var/log/envoy`（均读写，Envoy 仅写日志，不改 `dynamic` 的 `readOnly: true`）；
+   - `containers[sync]` 新增端口 `ports: [{ name: metrics, containerPort: 9903 }]`；
+   - `containers[sync]` 资源上限由 `limits.memory: 192Mi` 上调为 **`limits.memory: 384Mi`**，并增加环境变量 `GOMEMLIMIT=300MiB`（防止 28Mi 聚合表 + 并发 `/egress/denied` 序列化触发 OOMKill）；
+   - 镜像 tag 与当前分支保持一致（`api-server` 镜像按发布版本统一更新）。
+2. **`Service/workspace-egress`**（**关键修补**）：
+   - 必须补齐 `metadata.labels`：
+     ```yaml
+     metadata:
+       name: workspace-egress
+       namespace: agent-deploy-system
+       labels:
+         app.kubernetes.io/name: workspace-egress
+     ```
+     （否则 `ServiceMonitor` 的 `selector.matchLabels` 匹配不到任何 Service！）
+   - `spec.ports` 新增：
+     ```yaml
+     - name: metrics
+       port: 9903
+       targetPort: metrics
+     ```
+3. **`egress-sync` 新增 CLI flags**（均有默认值，YAML 无需显式传参）：
 
-Service `workspace-egress` 新增端口 `metrics: 9903 → metrics`。`proxy: 3128` 不变。
-
-### 6.2 不变的部分
-
-- **Envoy 镜像不变**（`envoyproxy/envoy:v1.40.2`）：访问日志与统计桶配置由 `egress-sync --init` 写入 `bootstrap.json`，随新二进制生效。
-- Envoy admin `127.0.0.1:9901` 仍 loopback，Service 不暴露。
-- 工作空间侧 `HTTP_PROXY`、NetworkPolicy、`egress-guard` iptables 规则**零改动**；allowlist 模式下工作空间 Pod 仍只能到代理 `3128`，到不了 `9903`。
-- `9903` 只提供只读的 `/metrics`、`/egress/*`、`/healthz`，与现有 operator / gateway metrics 同为"集群内明文只读"口径。
-
-### 6.3 exporter 参数（egress-sync 新增 flag，均有默认值，YAML 无需显式配置）
-
-| flag | 默认 | 说明 |
+| flag | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `--access-log` | `/var/log/envoy/access.log` | 活动文件路径 |
-| `--metrics-address` | `0.0.0.0:9903` | 指标/明细监听地址 |
+| `--access-log` | `/var/log/envoy/access.log` | 活动访问日志路径（`--init` 时同时预建该文件并 `0666`） |
+| `--metrics-address` | `0.0.0.0:9903` | 指标与 `/egress/*` 监听地址（传空字符串可禁用） |
+| `--sample-percent` | `1` | 正常放行请求日志抽样百分比（1~100，仅 `--init` 写进 `bootstrap.json`） |
 | `--rotate-bytes` | `33554432` | 单文件轮转阈值（32 MiB） |
-| `--retention-days` | `168h` | 归档保留时长 |
+| `--retention` | `168h` | 归档保留时长（7 天） |
 | `--max-disk-bytes` | `1073741824` | 归档总量上限（1 GiB） |
-| `--max-destinations` | `10000` | 被拒目标表上限（放行/异常表固定为其 1/5） |
-| `--top-hosts` | `200` | 导出到 Prometheus 的目标数 |
-
-### 6.4 滚动升级影响
-
-- Deployment 2 副本滚动更新，Service 多副本始终有可用代理，**转发不中断**。
-- 切换期间某副本未加载策略时，operator 的 `requireLoadedProxy` 会短暂返回 `syncing`，唤醒请求按既有机制重试，不会误放行。
-- 新旧 Pod 的 `access-log` 卷互相独立；旧 Pod（无 exporter）期间该副本无指标，看板表现为单副本数据。
+| `--max-destinations` | `10000` | 被拒详情表上限（放行/异常表为其 1/5，单源新 host 配额为其 1/5） |
+| `--top-hosts` | `200` | Prometheus `denied_total{host}` 粘性槽位上限 |
 
 ---
 
 ## 七、抓取、告警与 Recording Rules
 
-### 7.1 抓取（三处同步，与 workspace-gateway 完全同构）
+### 7.1 抓取架构与配置（适配集群内 Prometheus Agent + `remote_write`）
+
+> **生产实际链路（方案 D，主路径）**：
+> ```text
+> workspace-egress (:9903, ×2 副本)
+>   ──► 集群内 workspace-metrics-agent（Prometheus v3.5.3 --agent，ns: agent-deploy-system）
+>         • 按 Endpoints 分别抓每个 Pod，自动附带 global.external_labels.cluster（如 old / new）
+>         • 无需新增 RBAC、无需开 NodePort/SLB 或防火墙放行
+>         • 仅负责抓取与 remote_write，不执行告警与 Recording Rules
+>   ──► remote_write ──► 集群外中心 Prometheus（存双集群数据 + 跑 alert/recording rules + 供 Grafana 查询）
+> ```
+>
+> **对本方案的 4 点实际影响**：
+> 1. **必须严控基数**：2 副本按粘性槽位最坏合计约 ~1,230 条序列（~82 samples/s），完全在现有 Agent 规格（512Mi RAM / 512Mi WAL）承载范围内；同步建议把 `prometheus-agent-deploy.yaml` 的 `remote_write.queue_config.capacity` 从 `5000` 略调至 `10000`，为外部 Prometheus 短暂抖动留足缓冲。
+> 2. **不要在 exporter 内自造 `cluster` 标签，不要导出历史时间戳**：`cluster` 由 Agent 的 `external_labels` 自动注入；`/metrics` 仅导出当前累计值，避免 `remote_write` 报 out-of-order 丢样本。
+> 3. **禁止重复抓取**：外部 Prometheus 严禁再对 `workspace-egress` 配静态抓取，统一只走 Agent 推送。
+> 4. **文件落点区分**：
+>    - **生产生效**：`deploy/prometheus/prometheus-agent-deploy.yaml`（在 `workspace-metrics-agent-config` 中追加下方 job，更新后需 `kubectl -n agent-deploy-system rollout restart deploy/workspace-metrics-agent`）；`alert-rules.yaml` 与 `recording-rules.yaml` 下发到**外部中心 Prometheus**。
+>    - **仓库方案对齐维护**：同步补齐 `deploy/prometheus/prometheus-scrape.yaml`（原生抓取）与新建 `deploy/prometheus/servicemonitor-workspace-egress.yaml`（Prometheus Operator 备选，当前 Agent 模式不 apply）。
 
 ```yaml
       - job_name: workspace-egress
@@ -341,7 +404,9 @@ Service `workspace-egress` 新增端口 `metrics: 9903 → metrics`。`proxy: 31
         scrape_timeout: 5s
         kubernetes_sd_configs:
           - role: endpoints
-            namespaces: {names: [agent-deploy-system]}
+            namespaces:
+              names:
+                - agent-deploy-system
         relabel_configs:
           - source_labels: [__meta_kubernetes_service_name]
             regex: workspace-egress
@@ -349,72 +414,96 @@ Service `workspace-egress` 新增端口 `metrics: 9903 → metrics`。`proxy: 31
           - source_labels: [__meta_kubernetes_endpoint_port_name]
             regex: metrics
             action: keep
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
           - source_labels: [__meta_kubernetes_pod_name]
             target_label: pod
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: instance
+          - target_label: job
+            replacement: workspace-egress
 ```
 
-文件：`deploy/prometheus/prometheus-agent-deploy.yaml`（新增 job）、`prometheus-scrape.yaml`（新增 job）、新建 `servicemonitor-workspace-egress.yaml`。
+### 7.2 告警规则（追加到 `deploy/prometheus/alert-rules.yaml` 新 group `workspace-egress`，在外部中心 Prometheus 执行）
 
-### 7.2 告警（追加到 `alert-rules.yaml` 新 group `workspace-egress.*`，均 `by (cluster)`）
+> **Agent 断链提示**：`WorkspaceEgressTargetDown`（`up == 0`）仅在 **Agent 存活但抓不到 `workspace-egress:9903`** 时触发；若 Agent 自身宕机或 `remote_write` 断链，外部 Prometheus 侧该集群全部指标会变为 `absent`（5m 后无数据），需通过集群侧 Agent Pod 探活或在外部 Prometheus 按已知集群配置 `absent(up{job="workspace-egress",cluster="<集群名>"})` 兜底。
 
-| 告警名 | 表达式 / 阈值 | 级别 | 含义 |
-| :--- | :--- | :--- | :--- |
-| `WorkspaceEgressTargetDown` | `up{job="workspace-egress"} == 0` 持续 2m | critical | 抓不到代理指标 |
-| `WorkspaceEgressReplicaNotReady` | `sum by (cluster)(workspace_egress_sync_ready) < 2` 持续 5m | warning | 有副本未加载期望策略 |
-| `WorkspaceEgressDenyRatioHigh` | `denied / (allowed + denied)` 5m 均值 > 20% 持续 10m | warning | 大量请求撞白名单（可能是配置缺失或异常行为） |
-| `WorkspaceEgressDenySourceBurst` | 单 `source_ip` 10m 拒绝速率 > 1/s 持续 10m | warning | 单个工作空间高频撞白名单 |
-| `WorkspaceEgressUpstreamFailures` | `rate(upstream_connection_failures_total[5m]) > 0` 持续 5m | warning | 放行目标不可达 |
-| `WorkspaceEgressDNSFailures` | `rate(dns_queries_total{result="failure"}[5m]) > 0.1` 持续 5m | warning | 白名单域名解析失败 |
-| `WorkspaceEgressRouteUpdateRejected` | `increase(route_updates_total{result="rejected"}[10m]) > 0` | warning | Envoy 拒收新路由（如正则超限） |
-| `WorkspaceEgressAccessLogLag` | `workspace_egress_access_log_lag_bytes > 33554432` 持续 5m | warning | tailer 卡住或只读降级 |
-| `WorkspaceEgressDeniedTableOverflow` | `increase(denied_destinations_overflow_total[1h]) > 0` | info | 目标表满，排名长尾不完整 |
-| `WorkspaceEgressEnvoyMemoryHigh` | `envoy_memory_allocated_bytes > 419430400`（400 MiB / 512Mi）持续 5m | warning | Envoy 内存逼近上限 |
+| 告警名 | PromQL 表达式 | 持续时间 | 级别 | 含义 |
+| :--- | :--- | :--- | :--- | :--- |
+| `WorkspaceEgressTargetDown` | `up{job="workspace-egress"} == 0` | `2m` | critical | 抓不到代理指标 |
+| `WorkspaceEgressReplicaNotReady` | `sum by (cluster) (workspace_egress_sync_ready) < 2` | `5m` | warning | 有副本未加载期望策略 |
+| `WorkspaceEgressDenyRatioHigh` | `(sum by (cluster) (rate(workspace_egress_requests_total{outcome="denied"}[5m])) / clamp_min(sum by (cluster) (rate(workspace_egress_requests_total[5m])), 1e-9)) > 0.2 and sum by (cluster) (rate(workspace_egress_requests_total[5m])) > 0.5` | `10m` | warning | 高流量下拒绝率 > 20%（含 0.5 QPS 最低流量门槛防低流量误报） |
+| `WorkspaceEgressDenySourceBurst` | `sum by (cluster, source_ip) (rate(workspace_egress_denied_by_source_total{source_ip!="__others__"}[10m])) > 1` | `10m` | warning | 单来源高频撞白名单（>1 req/s） |
+| `WorkspaceEgressUpstreamFailures` | `sum by (cluster) (rate(workspace_egress_upstream_connection_failures_total[5m])) > 0.1` | `5m` | warning | 放行目标持续建连失败（>0.1/s） |
+| `WorkspaceEgressDNSFailures` | `sum by (cluster) (rate(workspace_egress_dns_queries_total{result="failure"}[5m])) > 0.1` | `5m` | warning | 白名单域名解析失败 |
+| `WorkspaceEgressRouteUpdateRejected` | `sum by (cluster) (increase(workspace_egress_route_updates_total{result="rejected"}[10m])) > 0` | `0m` | warning | Envoy 拒收新路由 |
+| `WorkspaceEgressAccessLogLag` | `max by (cluster, pod) (workspace_egress_access_log_lag_bytes) > 33554432` | `5m` | warning | tailer 卡住或降级只读 |
+| `WorkspaceEgressDeniedTableOverflow` | `sum by (cluster) (increase(workspace_egress_denied_destinations_overflow_total[1h])) > 0` | `0m` | info | 详情表满或单源触发防致盲上限 |
+| `WorkspaceEgressEnvoyMemoryHigh` | `max by (cluster, pod) (workspace_egress_envoy_memory_physical_bytes) > 838860800` | `5m` | warning | Envoy 物理内存 > 800 MiB（limits 1 GiB） |
 
-### 7.3 Recording Rules（追加到 `recording-rules.yaml`）
+### 7.3 Recording Rules（追加到 `deploy/prometheus/recording-rules.yaml`）
 
-| 记录名 | 表达式 |
-| :--- | :--- |
-| `workspace:egress:requests:rate5m` | `sum by (cluster, outcome)(rate(workspace_egress_requests_total[5m]))` |
-| `workspace:egress:denied_by_host:rate5m` | `sum by (cluster, host)(rate(workspace_egress_denied_total[5m]))` |
-| `workspace:egress:denied_ratio5m` | `sum by (cluster)(rate(...{outcome="denied"}[5m])) / clamp_min(sum by (cluster)(rate(workspace_egress_requests_total[5m])), 1e-9)` |
-| `workspace:egress:request_duration:p95_5m` | `histogram_quantile(0.95, sum by (le, cluster)(rate(workspace_egress_request_duration_seconds_bucket[5m])))` |
-
----
-
-## 八、实施清单与顺序
-
-| # | 文件 | 内容 | 测试 |
-| :--- | :--- | :--- | :--- |
-| 1 | `internal/egress/envoy.go`（`Bootstrap()`） | 加 `access_log`（JSON 格式 + 过滤器）与 `stats_config`（自定义时延桶） | `envoy_test.go`：断言过滤器结构、**不含** `path`/`user_agent` 字段 |
-| 2 | `internal/egress/accesslog.go`（新） | 日志行结构体、解析、分类（denied / upstream_error / allowed_sampled）、`host` 规范化 | 单测：字段解析、`direct_response` 判定、默认端口补全、非法行 |
-| 3 | `internal/egress/destinations.go`（新） | 有界聚合表、Top-K 快照、溢出桶、JSON 输出 | 单测：上限/溢出/来源 Top-16 截断/排序 |
-| 4 | `internal/egress/stats.go`（新） | Envoy `/stats` JSON 名称 → 指标映射；Prometheus 格式直方图 ms→s 转换 | 单测：用附录 A.4 实测输出作 fixture |
-| 5 | `cmd/egress-sync/`：`main.go`、`exporter.go`、`tailer.go`（新） | metrics 服务、tail/轮转/清理、启动重放、`--init` 预建日志文件、新 flag | 单测：轮转（临时目录）、重放、只读降级 |
-| 6 | `cmd/api-server/egress_denied.go`（新）+ `main.go` 路由 | `GET /api/egress/denied`、`/api/egress/allowed`、`/api/egress/upstream-errors` | 单测：httptest 假副本、合并逻辑、来源 IP 映射 |
-| 7 | `web/portal/src/components/egress-view.tsx`、`App.tsx`/store | 「被拒绝访问详情」卡、分页/搜索/排序、深链接 | `npm run build`；重建 `cmd/api-server/portal.html` |
-| 8 | `deploy/egress-proxy.yaml`、`deploy/production-egress/egress-install.*.yaml`（3 份） | §6.1 卷/挂载/端口；镜像 tag 占位 `v1.0.47` | `kubectl apply --dry-run=client` |
-| 9 | `deploy/prometheus/*` | agent job、scrape job、ServiceMonitor、告警、recording | `promtool check config/rules` |
-| 10 | `deploy/grafana/dashboards/workspace-egress.json`（新）、`workspace-operator.json`（折叠行） | §5.1 | JSON 结构校验 |
-| 11 | 文档 | `deploy/prometheus/README.md`、`docs/prometheus/monitoring-dashboard-guide.md`（新增第 11 节）、`docs/reference/api_manual.md`（新接口）、`docs/README.md` 索引、`docs/architecture/network_flow_pod_to_external.md`（附录加监控入口） | — |
-| 12 | （UAT 后）`docs/runbooks/releases/261211-v1.0.47-production-runbook.md` | 开篇列"要动的 / 随镜像走的 / 不要动的" | — |
-
-**端到端本地验证（实施阶段执行，不占集群）**：用真实 Go 代码生成 `bootstrap.json`/`routes.json` → 启动 `envoyproxy/envoy:v1.40.2` 容器（UID 101）+ 交叉编译的 linux `egress-sync` 容器（UID 102）共享卷与网络命名空间 → `curl` 发拒绝/放行/异常请求 → 校验 `/metrics` 与 `/egress/denied`，并复现 §3.1 轮转与 §3.3 重放。
+```yaml
+    - name: workspace-egress.summary
+      interval: 1m
+      rules:
+        - record: workspace:egress:requests:rate5m
+          expr: sum by (cluster, outcome) (rate(workspace_egress_requests_total[5m]))
+        - record: workspace:egress:denied_by_host:rate5m
+          expr: sum by (cluster, host) (rate(workspace_egress_denied_total[5m]))
+        - record: workspace:egress:denied_ratio5m
+          expr: |
+            sum by (cluster) (rate(workspace_egress_requests_total{outcome="denied"}[5m]))
+              / clamp_min(sum by (cluster) (rate(workspace_egress_requests_total[5m])), 1e-9)
+        - record: workspace:egress:request_duration:p95_5m
+          expr: histogram_quantile(0.95, sum by (le, cluster) (rate(workspace_egress_request_duration_seconds_bucket[5m])))
+```
 
 ---
 
-## 九、风险、取舍与待确认项
+## 八、按文件实施顺序（严格按此顺序逐步完成）
 
-| # | 项 | 说明 / 建议 |
-| :--- | :--- | :--- |
-| 1 | **来源 IP 是否为 Pod IP**（待 UAT 验证） | 集群内 Pod→Service 通常保留源 IP；若 ACK Terway/ENI 或节点代理做了 SNAT，看到的会是节点 IP，则"按来源"退化为"按节点"。验证方法：UAT 发一条拒绝请求后查 `/egress/denied` 的 `sources`。 |
-| 2 | 抽样率 1% 是否合适 | 流量低时排名需更长时间窗；可在实施时把 `percent_sampled` 做成 flag（默认 1%）。 |
-| 3 | 默认上限（10k / 16 / 8）、保留 7 天 / 1 GiB | 均可配；建议先按默认上 UAT 观察一周再定。 |
-| 4 | `emptyDir` 不设 `sizeLimit` 的取舍 | 设了会在超限时驱逐代理 Pod（可能两副本同时被驱逐）；不设则依赖轮转 + 保留策略，最坏由 `max-disk-bytes` 封顶 1 GiB。 |
-| 5 | 只读降级场景 | 若 init 未预建文件（如异常升级路径），Envoy 自建的文件 sync 无法轮转 → 只读 + 告警，不影响转发。 |
-| 6 | 门户跳转地址 | 两套集群门户域名不同，用看板变量 `$portal_url` 手工填。 |
-| 7 | 镜像版本号 | 按 `v1.0.47` 占位，投产前确认。 |
-| 8 | `9903` 的暴露面 | 与现有 operator/gateway metrics 同口径（集群内明文只读）。如需进一步收紧，可对代理 Pod 加仅限 `9903` 入站的 NetworkPolicy（放行 monitoring 与 api-server 所在命名空间）——但这打破"`agent-deploy-system` 不装 NetworkPolicy"约定，**建议本次不做**，列为后续可选项。 |
-| 9 | 明细口径 | 两副本各自统计，门户/api-server 聚合；Prometheus 排名用 `sum by (host)`。 |
+| 步骤 | 文件 | 具体改动 | 验收标准 |
+| :--- | :--- | :--- | :--- |
+| 1 | `internal/egress/envoy.go` + `envoy_test.go` | 新增 `BootstrapWithOptions`（保留原 `Bootstrap(nodeID, dynamicPath)` 签名兼容调用方，默认启用 `/var/log/envoy/access.log` 与 `samplePercent=1`）：在 `hcm` 加 `access_log`（附录 A.2 结构，11 个安全字段，不含 `path`/`user_agent`）与顶层 `stats_config.histogram_bucket_settings`（`http.egress.downstream_rq_time` 与 `cluster.forward.upstream_rq_time` 桶 `[1,5,10,25,50,100,250,500,1000,2500,5000,10000,30000,60000,300000]`） | `go test ./internal/egress/...` 全绿；断言不含 `path`/`user_agent` |
+| 2 | `internal/egress/accesslog.go` + `accesslog_test.go`（新） | 定义日志行结构体 `AccessLogEntry`、JSON 解析、分类（`denied` / `upstream_error` / `allowed_sampled`）、`NormalizeAuthority(raw, method)` 清洗规范化与非法字符拦截 | 单测覆盖 `direct_response` 判定、上游 403 不算白名单拒绝、默认端口补全、大写/末尾点/IPv6/超长与控制字符、非法行 |
+| 3 | `internal/egress/destinations.go` + `destinations_test.go`（新） | 实现有界详情表 `DestinationStore`（10k/2k 上限 + 单源 IP 配额 + Top-16 来源/Top-8 上游）、**粘性 Prometheus Counter（`SeedPromSlots` + 运行期只增不减 + 单调 `__others__`）**、快照排序与 JSON 序列化、合并辅助函数 `MergeSnapshots` | 单测覆盖：溢出、单源防致盲、**100% 单调性（新 host 出现后 `__others__` 绝不下降）**、跨副本合并排序 |
+| 4 | `internal/egress/stats.go` + `stats_test.go`（新） | 实现 Envoy `/stats?format=json` 解析 + `/stats/prometheus` 直方图解析（ms → s 桶与 `_sum` 转换） | 单测用附录 A.4 实测格式作 fixture，验证桶转换、sum 转换、缺失字段容错 |
+| 5 | `cmd/egress-sync/tailer.go`、`exporter.go`、`main.go` + `tailer_test.go`、`exporter_test.go` | 实现：启动 `--init` 预建 `access.log`（`0666`）；按 §3.3 顺序异步重放 → `SeedPromSlots` → 启动 `:9903`（`/metrics`、`/egress/{denied,allowed,upstream-errors}`、`/healthz`）；实现 §3.1 轮转（主路径 `rename` + `POST /reopen_logs`，降级路径无写回截断）与过期清理；自定义 `prometheus.Collector` 暴露 §4 全部指标（含 `http_url` 规则数） | 单测覆盖：轮转（mock `/reopen_logs` 与降级截断）、重放与播种、只读降级、`/metrics` 与 `/egress/denied` 响应格式 |
+| 6 | `cmd/api-server/egress_denied.go` + `egress_denied_test.go` + `main.go` | 注册 `/api/egress/{denied,allowed,upstream-errors}`（`requireAuth`，复用共享 `*egressFleetCache`）；并发拉取各代理副本 `limit=0`（`Proxy: nil`、3s 超时）→ 合并 → 排序 → 分页 → 仅对当前页按 `StartTime <= lastSeen` 做 Pod IP 映射 | 单测用 `httptest` 假双副本验证：跨副本排名合并（证明第 101+101 名进入 Top 100）、单副本超时降级标注、IP 复用（新 Pod `StartTime > lastSeen` 不误标） |
+| 7 | `web/portal/src/App.tsx`、`store.ts`、`components/egress-view.tsx` | 新增「被拒绝访问详情」卡（Top 50 + 查看全部/分页/过滤/排序/三视图切换 + 口径提示条）；支持 `?egress_denied_host=` 深链接自动切 tab 并筛选；`npm run build` 更新 `cmd/api-server/portal.html` | `npm run build` 与 `go test ./cmd/api-server/...` 全绿 |
+| 8 | `deploy/egress-proxy.yaml`、`deploy/production-egress/egress-install.yaml`（共 2 份） | 按 §6 补 `access-log` 卷与挂载、`sync` 端口 `9903`、`limits.memory: 384Mi` + `GOMEMLIMIT=300MiB`、`Service` 补 `metadata.labels` 与 `metrics: 9903` | `go test ./internal/egress -run TestDeployManifestsDecodeIntoAPITypes` 全绿 |
+| 9 | `deploy/prometheus/*` + `deploy/grafana/dashboards/*` | 更新 `prometheus-agent-deploy.yaml`（追加 `workspace-egress` job，并将 `queue_config.capacity` 从 `5000` 调至 `10000`）、`prometheus-scrape.yaml`、`alert-rules.yaml`、`recording-rules.yaml`；新建 `servicemonitor-workspace-egress.yaml` 与 `workspace-egress.json`；更新 `workspace-operator.json` 折叠行 | YAML 与 JSON 语法校验通过；PromQL 指标名与 §4 逐一对齐 |
+| 10 | 真实 Envoy v1.40.2 容器 E2E 验证 | 见 §9，用真实 `envoyproxy/envoy:v1.40.2`（UID 101）+ 交叉编译 `egress-sync`（UID 102）实测全链路 | 全部 6 项 E2E 实测通过 |
+
+---
+
+## 九、必做验证：真实 `envoyproxy/envoy:v1.40.2` 容器端到端清单
+
+在本地用 Go 生成真实 `bootstrap.json` / `routes.json`，以同网络命名空间 + 共享卷运行 `envoyproxy/envoy:v1.40.2`（`--user 101:101`）与 linux/amd64 编译的 `egress-sync`（`--user 102:102`），逐项验证并记录实测输出：
+
+1. **拒绝与放行流量打点**：发起未授权域名/未授权 `httpURLs` 路径（403）、授权 HTTP/HTTPS 放行（200）、上游不可达（503 `UC`）三类请求，确认 `/metrics` 中 `workspace_egress_requests_total{outcome="allowed|denied|local_error"}`、`workspace_egress_denied_total{host}`、`workspace_egress_upstream_errors_total` 计数与实际请求数精确一致（重点核验 HTTPS CONNECT 隧道关闭后 `cluster.forward.upstream_rq_completed` 确实 +1）。
+2. **直方图单位转换**：确认 `workspace_egress_request_duration_seconds_bucket` 的 `le` 为秒（`0.001`..`300`）且 `_sum` 为秒而非毫秒。
+3. **无敏感信息泄露**：检查 `/var/log/envoy/access.log` 原始行，确认不含 URL path / `?token=...` / `User-Agent` / `Authorization`。
+4. **轮转零丢行验证**：用小阈值 `--rotate-bytes=1024` 持续发送请求触发多次轮转，确认 `POST /reopen_logs` 返回 200、生成 `access-YYYYMMDD-NNN.log`、新日志写入新 `access.log`、`rotations_total` 递增且 `denied_total` 总数与发送次数一致。
+5. **重启重放与粘性 Counter**：重启 `egress-sync` 容器（保留共享卷），确认启动后 `/egress/denied` 恢复历史计数、`/metrics` 中既有 host 与 `__others__` 单调不减。
+6. **跨副本合并分页**：用 `cmd/api-server` 单测或本地双实例验证合并排序后再分页。
+
+---
+
+## 十、不要做的事（给实施模型的明确禁令）
+
+- **不要**在每次 `/metrics` 抓取时动态替换 Top-200 集合并把剩余条目实时求和写进 `__others__`（必须严格按 §3.2 B 粘性槽位实现，保证 Counter 永不倒退）。
+- **不要**把轮转时读到的尾巴写回 `access.log`（必须按 §3.1 走 `rename + /reopen_logs`，降级时只解析并归档后直接 `Truncate(0)`）。
+- **不要**在 `api-server` 把 `limit`/`offset` 透传给代理副本后再合并（必须先拉取 `limit=0` 合并排序后再分页）。
+- **不要**在 `/api/egress/denied` 中新写全集群 uncached `k.List(PodList)`（必须复用现有 `egressFleetCache` 并做 `StartTime <= lastSeen` 校验）。
+- **不要**忘记给 `Service/workspace-egress` 添加 `metadata.labels: { app.kubernetes.io/name: workspace-egress }`。
+- **不要**把 URL `path` 或 `query` 放进 Prometheus 标签，或记录到 `access.log` 中。
+- **不要**让 `workspace_egress_sync_ready` 破坏 `:9902/ready` 的数据面探针语义（ConfigMap 异常时 `:9902/ready` 仍看 Envoy 存活与已加载版本，不摘除健康流量；`workspace_egress_sync_ready` 才反映 `state == "loaded"`）。
+- **不要**更改现有 `Bootstrap(nodeID, dynamicPath)` 签名导致旧测试或调用方编译失败（新增 `BootstrapWithOptions` 并让 `Bootstrap` 委托它）。
+- **不要**在 `go.mod` 引入新第三方依赖（已有 `prometheus/client_golang` 与标准库完全够用）。
+- **不要**在 `egress-sync` exporter 里硬编码 `cluster` 标签或输出带历史时间戳的样本（`cluster` 由 Prometheus Agent 的 `external_labels` 统一注入，历史时间戳会导致 `remote_write` 报 out-of-order 丢样本）。
+- **不要**跳过真实 `envoyproxy/envoy:v1.40.2` 容器验证直接宣称完成。
 
 ---
 
@@ -422,7 +511,7 @@ Service `workspace-egress` 新增端口 `metrics: 9903 → metrics`。`proxy: 31
 
 ### A.1 环境
 
-`docker run envoyproxy/envoy:v1.40.2 --user 101:101`，挂载 `bootstrap.json` / `routes.json`；admin 仅容器内 `127.0.0.1:9901`（通过 `--network container:` 的 alpine `wget` 访问）；日志卷为 docker named volume，由 UID 102 预 `touch` + `chmod 0666`。
+`docker run envoyproxy/envoy:v1.40.2 --user 101:101`，挂载 `bootstrap.json` / `routes.json`；admin 仅容器内 `127.0.0.1:9901`；日志卷由 UID 102 预 `touch` + `chmod 0666`。
 
 ### A.2 已验证可用的访问日志配置
 
@@ -438,12 +527,28 @@ Service `workspace-egress` 新增端口 `metrics: 9903 → metrics`。`proxy: 31
   "typed_config": {
     "@type": "type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog",
     "path": "/var/log/envoy/access.log",
-    "log_format": {"json_format": { "...": "..." }, "omit_empty_values": true}
+    "log_format": {
+      "json_format": {
+        "start_time": "%START_TIME(%Y-%m-%dT%H:%M:%S.%f%z)%",
+        "method": "%REQ(:METHOD)%",
+        "authority": "%REQ(:AUTHORITY)%",
+        "source_ip": "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%",
+        "protocol": "%PROTOCOL%",
+        "response_code": "%RESPONSE_CODE%",
+        "response_code_details": "%RESPONSE_CODE_DETAILS%",
+        "response_flags": "%RESPONSE_FLAGS%",
+        "upstream_host": "%UPSTREAM_HOST%",
+        "duration_ms": "%DURATION%",
+        "bytes_received": "%BYTES_RECEIVED%",
+        "bytes_sent": "%BYTES_SENT%"
+      },
+      "omit_empty_values": true
+    }
   }
 }]
 ```
 
-### A.3 踩坑（配置被拒的写法，供实施时避开）
+### A.3 踩坑（配置被拒的写法，实施时避开）
 
 | 错误写法 | Envoy 报错 | 正确写法 |
 | :--- | :--- | :--- |
@@ -452,23 +557,16 @@ Service `workspace-egress` 新增端口 `metrics: 9903 → metrics`。`proxy: 31
 | `status_code_filter: {code, comparison_operator}` | `StatusCodeFilter ... no such field: 'code'` | `{"comparison": {"op": "EQ", "value": {"default_value": 403}}}` |
 | `runtime_fraction` / `run_time_percent` | `no such field` | `{"runtime_filter": {"runtime_key": "...", "percent_sampled": {...}}}` |
 | `buffer_flush_interval` | `FileAccessLog ... no such field` | 不存在；Envoy 默认 ≈1s flush |
-| `%VIRTUAL_HOST_NAME%` | 启动失败 `Not supported field in StreamInfo` | 不用；用 `response_code_details == direct_response` 判拒绝 |
+| `%VIRTUAL_HOST_NAME%` | 启动失败 `Not supported field in StreamInfo` | 不用；用 `response_code_details == "direct_response"` 判拒绝 |
 | `path: unix://...` | `unable to open file 'unix:///...'` | 只能用普通文件 |
 | `RouteAction.stat_prefix` | `RouteAction ... no such field` | 1.40.2 无 per-route 统计 |
 
 ### A.4 `/stats` 实测要点
 
-- `/stats?format=json` 返回 `{"stats":[{"name":..., "value":...}, ..., {"histograms": {...}}]}`；**非**纯数组。
-- `filter=<regex>` 对**点分原名**匹配（如 `filter=http.egress.downstream_rq_time`），对 Prometheus 格式同样生效；`usedonly=true` 只返回非零。
-- `/stats/prometheus` 的 `envoy_http_downstream_rq_time_bucket{le=...}` 与 `envoy_http_downstream_rq_time_sum` **单位是毫秒**（实测 2 条 3.0s + 2.3s 请求 `_sum=5298`），转秒后才能用 `_seconds` 后缀。
-- `stats_config.histogram_bucket_settings[{match:{prefix:"http.egress.downstream_rq_time"}, buckets:[1,5,10,...,300000]}]` 生效（`le="1"`、`le="5"`）。
-- 全量 414 条统计中**没有** `http.egress.vhost.*`。
-
-### A.5 日志文件行为实测
-
-- Envoy 自建文件：`-rw-r--r-- 101 101`（sync 无法写）；UID 102 预建并 `chmod 0666` 后：Envoy 追加写、权限保持 `-rw-rw-rw- 102 102`。
-- sync（UID 102）执行 `: > access.log` 截断后，Envoy 后续写入落在偏移 0，无空洞；截断前已缓冲未 flush 的行在随后 flush 时正常落盘。
-- 请求结束到日志可见 ≈ 1s。
+- `/stats?format=json` 返回 `{"stats":[{"name":..., "value":...}, ..., {"histograms": {...}}]}`（非纯数组）。
+- `filter=<regex>` 对点分原名匹配（如 `filter=^(http\.egress\.downstream_rq_time|cluster\.forward\.upstream_rq_time)$`），对 `/stats/prometheus` 同样生效。
+- `/stats/prometheus` 中 `envoy_http_downstream_rq_time_bucket{le=...}` 与 `_sum` **单位是毫秒**，除以 1000 转秒后才能用 `_seconds` 后缀。
+- `stats_config.histogram_bucket_settings[{match:{prefix:"http.egress.downstream_rq_time"}, buckets:[1,5,10,25,50,100,250,500,1000,2500,5000,10000,30000,60000,300000]}]` 生效。
 
 ---
 
@@ -485,15 +583,15 @@ sum by (cluster) (rate(workspace_egress_requests_total{outcome="denied"}[5m]))
 # 被拒目标 Top 10（时间窗内次数）
 topk(10, sum by (host) (increase(workspace_egress_denied_total[$__range])))
 
-# 撞白名单最多的来源 IP Top 20
-topk(20, sum by (source_ip) (increase(workspace_egress_denied_by_source_total[$__range])))
+# 撞白名单最多的来源 IP Top 20（排除 __others__）
+topk(20, sum by (source_ip) (increase(workspace_egress_denied_by_source_total{source_ip!="__others__"}[$__range])))
 
 # 放行目标 Top 20（1% 抽样估算）
 topk(20, sum by (host) (increase(workspace_egress_allowed_sampled_total[$__range]))) * 100
 
-# 请求时延 P95
+# 连接/请求持续时长 P95（含 CONNECT 长连接隧道）
 histogram_quantile(0.95, sum by (le, cluster) (rate(workspace_egress_request_duration_seconds_bucket[5m])))
 
-# 就绪副本数
+# 已加载期望策略副本数
 sum by (cluster) (workspace_egress_sync_ready)
 ```
