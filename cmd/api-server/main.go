@@ -179,6 +179,10 @@ func buildAPIMux(ctx context.Context, k8sClient client.Client, workspaceCache *w
 	mux.HandleFunc("/api/auth/check", authCheckHandler)
 	mux.HandleFunc("/api/egress/config", egressConfigHandler(k8sClient))
 	mux.HandleFunc("/api/egress/status", egressStatusHandler(k8sClient))
+	mux.HandleFunc("/api/oss/status", ossStatusHandler())
+	mux.HandleFunc("/api/oss/probe", ossProbeHandler())
+	mux.HandleFunc("/api/oss/workspaces/diagnose", ossDiagnoseHandler())
+	mux.HandleFunc("/api/oss/orphans/cleanup", ossOrphanCleanupHandler())
 	// The workspace APIs are intentionally public and do not require the
 	// session cookie issued by /api/login.
 	mux.HandleFunc("/api/workspaces", workspaceRouter(k8sClient, workspaceCache))

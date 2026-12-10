@@ -1,7 +1,7 @@
 # 监控看板使用指南
 
 > **适用对象**：值班运维、一线支持、研发  
-> **覆盖看板**：`Workspace Gateway - 统一入口网关与实例分布`（数据面） · `Workspace Operator - 规模与调谐水位`（控制面）  
+> **覆盖看板**：`Workspace Gateway - 统一入口网关与实例分布`（数据面） · `Workspace Operator - 规模与调谐水位`（控制面） · `OSS CSI Storage - 存储控制面、节点插件与挂载链路`（存储底座）  
 > **使用目标**：先认识两张看板的各个模块，再在 3 分钟内回答三个问题——**是不是故障、故障在哪一层、下一步查什么。**
 
 ---
@@ -322,6 +322,23 @@ flowchart TD
 | 内存紧急 | RSS > `1.85GiB` 持续 3m | critical |
 | 协程异常 | `go_goroutines > 2000` 持续 10m | warning |
 
+### 6.3 OSS CSI 存储底座告警（已内置独立规则文件）
+
+对应规则文件：[alert-rules-oss-csi.yaml](../../deploy/prometheus/alert-rules-oss-csi.yaml)（按 `by (cluster)` 分组，覆盖 `oss-csi-attacher`、`oss-csi-controller`、`oss-csi-plugin` 与 Operator `pvc` 阶段）。
+
+| 告警名 | 触发条件 | 级别 | 关注点 |
+| :--- | :--- | :---: | :--- |
+| `OSSCSIAttacherTargetDown` / `OSSCSIControllerTargetDown` | `up == 0` 持续 2m | critical | CSI 控制面实例失联 |
+| `OSSCSIControllerReplicasDegraded` | 在线 attacher 副本 `< 2` 持续 5m | warning | `csi-controller-oss` 高可用降级 |
+| `OSSCSIComponentFrequentRestart` | 任意 OSS CSI 组件 15m 内进程重启 `> 2` 次 | warning | 控制面或节点插件反复重启 / OOM / 探针失败 |
+| `OSSCSIPluginTargetDown` | 某节点 `csi-plugin-oss` `up == 0` 持续 2m | critical | 节点插件失联，建议及时 `cordon` 故障节点止损 |
+| `OSSCSIAttachErrorRateHigh` | `grpc_status_code != OK` 速率 `> 0` 持续 3m | warning | Attach/Detach gRPC 报错（查控制面与 `ack-csi-fuse`） |
+| `OSSCSIAttachLatencyHigh` | `ControllerPublish/Unpublish` P95 `> 10s` 持续 5m | warning | FUSE Pod 拉起或 OSS 连接变慢 |
+| `OSSCSIGRPCErrorRateHigh` | `csi-controller`/`csi-plugin` gRPC `code != OK` 速率 `> 0` 持续 3m | warning | 驱动控制面/节点面 CSI gRPC 执行失败 |
+| `OSSCSIMountPointUnhealthy` | `node_volume_mount_point_status == 1` 持续 2m | critical | 节点 FUSE 挂载点健康检查失败 |
+| `OSSCSIOperatorPVCStageErrors` | `workspace_reconcile_errors_total{stage="pvc"}` 速率 `> 0` 持续 3m | warning | Operator 创建 OSS PV/PVC 失败 |
+| `OSSCSI*HighMemory` / `OSSCSIHighGoroutines` | RSS `> 85%` limit 或 Goroutines `> 1000` | warning | 控制面或节点插件资源逼近上限 |
+
 ---
 
 ## 7. 排障常用命令与 PromQL
@@ -478,8 +495,11 @@ histogram_quantile(0.95,
 - **导入看板**：Grafana → Dashboards → New → Import，依次上传以下 JSON 并选择 Prometheus 数据源（`uid` 固定，重复导入直接覆盖）：
   - [workspace-gateway.json](../../deploy/grafana/dashboards/workspace-gateway.json)（`uid: workspace-gateway`）
   - [workspace-operator.json](../../deploy/grafana/dashboards/workspace-operator.json)（`uid: workspace-operator`）
+  - [oss-csi-storage.json](../../deploy/grafana/dashboards/oss-csi-storage.json)（`uid: oss-csi-storage`）
 - **配置与文档**：
   - [alert-rules.yaml](../../deploy/prometheus/alert-rules.yaml)（Operator 告警规则）
+  - [alert-rules-oss-csi.yaml](../../deploy/prometheus/alert-rules-oss-csi.yaml)（OSS CSI 存储底座告警规则）
+  - [oss-csi-observability-runbook.md](../runbooks/oss-csi-observability-runbook.md)（OSS CSI 高并发运维与应急排障手册）
   - [prometheus-agent-deploy.yaml](../../deploy/prometheus/prometheus-agent-deploy.yaml)（Prometheus Agent 部署清单）
   - [deploy/grafana/README.md](../../deploy/grafana/README.md)（抓取配置、详细指标说明与容量三角）
   - [workspace_gateway_design.md](../design/workspace_gateway_design.md)（统一入口网关设计实施稿）

@@ -1,0 +1,22 @@
+# Build the oss-watchdog binary (OSS CSI 4-component observability & sync canary).
+FROM golang:1.26-alpine AS builder
+ARG TARGETOS
+ARG TARGETARCH
+
+WORKDIR /workspace
+COPY go.mod go.mod
+COPY go.sum go.sum
+RUN go mod download
+
+COPY . .
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
+    go build -buildvcs=false -a -o oss-watchdog ./cmd/oss-watchdog
+
+FROM gcr.io/distroless/static:nonroot
+WORKDIR /
+COPY --from=builder /workspace/oss-watchdog .
+USER 10001:10001
+
+EXPOSE 8080 9090
+ENTRYPOINT ["/oss-watchdog"]

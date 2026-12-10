@@ -1,0 +1,232 @@
+# OSS CSI 存储控制面与节点插件告警规则（Prometheus Operator / 原生 Prometheus 通用）。
+#
+# 用法（Prometheus Operator）：
+#   kubectl apply -n <Prometheus 所在命名空间> -f alert-rules-oss-csi.yaml
+#   （注意调整 metadata.labels 命中 Prometheus CR 的 ruleSelector，例如 release: prometheus）
+# 用法（原生 Prometheus）：
+#   将 spec.groups 下的内容复制到 prometheus.yml 的 rule_files 所指文件中并 reload。
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: oss-csi-storage-alerts
+  namespace: monitoring
+  labels:
+    release: prometheus
+spec:
+  groups:
+    - name: oss-csi.availability
+      rules:
+        - alert: OSSCSIAttacherTargetDown
+          expr: up{job="oss-csi-attacher"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "OSS CSI attacher target {{ $labels.pod }} down (cluster={{ $labels.cluster }})"
+            description: "Prometheus cannot scrape external-oss-attacher on {{ $labels.pod }} (node={{ $labels.node }}) for more than 2 minutes."
+
+        - alert: OSSCSIControllerTargetDown
+          expr: up{job="oss-csi-controller"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "OSS CSI controller target {{ $labels.pod }} down (cluster={{ $labels.cluster }})"
+            description: "Prometheus cannot scrape csi-controller on {{ $labels.pod }} (node={{ $labels.node }}) for more than 2 minutes."
+
+        - alert: OSSCSIControllerReplicasDegraded
+          expr: sum by (cluster) (up{job="oss-csi-attacher"}) < 2
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "OSS CSI controller HA replicas degraded (cluster={{ $labels.cluster }})"
+            description: "Only {{ $value }} external-oss-attacher replica(s) are up in cluster {{ $labels.cluster }} (expected 2 for HA)."
+
+        - alert: OSSCSIComponentFrequentRestart
+          expr: changes(process_start_time_seconds{job=~"oss-csi-.*"}[15m]) > 2
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "OSS CSI component restarting frequently (cluster={{ $labels.cluster }}, job={{ $labels.job }}, pod={{ $labels.pod }})"
+            description: "Process start time for {{ $labels.job }}/{{ $labels.pod }} changed {{ $value }} times in 15m; check pod events, OOMKilled status, or probe failures."
+
+        - alert: OSSCSIPluginTargetDown
+          expr: up{job="oss-csi-plugin"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "OSS CSI node plugin down on node {{ $labels.node }} (cluster={{ $labels.cluster }})"
+            description: "csi-plugin-oss {{ $labels.pod }} on node {{ $labels.node }} is unreachable for >2m; consider cordoning node {{ $labels.node }} to prevent new Workspaces from getting stuck in ContainerCreating."
+
+    - name: oss-csi.operations
+      rules:
+        - alert: OSSCSIAttachErrorRateHigh
+          expr: sum by (cluster, method_name, grpc_status_code) (rate(csi_sidecar_operations_seconds_count{job="oss-csi-attacher", grpc_status_code!="OK"}[5m])) > 0
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "OSS CSI attach/detach errors detected (cluster={{ $labels.cluster }}, method={{ $labels.method_name }}, code={{ $labels.grpc_status_code }})"
+            description: "external-oss-attacher is receiving non-OK gRPC responses ({{ $labels.grpc_status_code }}) at {{ $value | printf \"%.2f\" }}/s; inspect csi-controller-oss and ack-csi-fuse pods."
+
+        - alert: OSSCSIAttachLatencyHigh
+          expr: histogram_quantile(0.95, sum by (le, cluster, method_name) (rate(csi_sidecar_operations_seconds_bucket{job="oss-csi-attacher", method_name=~"/csi.v1.Controller/Controller(Publish|Unpublish)Volume"}[5m]))) > 10
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "OSS CSI {{ $labels.method_name }} P95 latency > 10s (cluster={{ $labels.cluster }})"
+            description: "P95 latency for {{ $labels.method_name }} reached {{ $value | printf \"%.2f\" }}s over 5m; check FUSE Pod startup and OSS connectivity."
+
+        - alert: OSSCSIGRPCErrorRateHigh
+          expr: sum by (cluster, job, method, code) (rate(csi_grpc_execution_count{job=~"oss-csi-(controller|plugin)", code!="OK"}[5m])) > 0
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "OSS CSI gRPC errors detected (cluster={{ $labels.cluster }}, job={{ $labels.job }}, method={{ $labels.method }}, code={{ $labels.code }})"
+            description: "{{ $labels.job }} is returning non-OK gRPC status {{ $labels.code }} for {{ $labels.method }} at {{ $value | printf \"%.2f\" }}/s; inspect csi-controller-oss, csi-plugin-oss, and ack-csi-fuse."
+
+        - alert: OSSCSIMountPointUnhealthy
+          expr: node_volume_mount_point_status{job="oss-csi-plugin"} == 1
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "OSS CSI mount point unhealthy on node {{ $labels.node }} (cluster={{ $labels.cluster }})"
+            description: "node_volume_mount_point_status reported 1 (unhealthy) on {{ $labels.pod }} (node={{ $labels.node }}) for >2m; inspect ossfs FUSE Pod and host mount point."
+
+        - alert: OSSCSIOperatorPVCStageErrors
+          expr: sum by (cluster) (rate(workspace_reconcile_errors_total{stage="pvc"}[5m])) > 0
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Workspace Operator PVC reconcile errors detected (cluster={{ $labels.cluster }})"
+            description: "Operator PVC/PV reconcile stage is failing at {{ $value | printf \"%.2f\" }}/s; check StorageClass alicloud-oss and PV/PVC creation."
+
+    - name: oss-csi.resources
+      rules:
+        - alert: OSSCSIControllerHighMemory
+          expr: max by (cluster, pod) (process_resident_memory_bytes{job="oss-csi-controller"}) > 456340275
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "OSS CSI controller RSS > 85% of 512Mi limit (cluster={{ $labels.cluster }}, pod={{ $labels.pod }})"
+            description: "csi-controller RSS is {{ $value | humanize1024 }}B (limit 512MiB)."
+
+        - alert: OSSCSIPluginHighMemory
+          expr: max by (cluster, node, pod) (process_resident_memory_bytes{job="oss-csi-plugin"}) > 456340275
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "OSS CSI plugin RSS > 85% of 512Mi limit (cluster={{ $labels.cluster }}, node={{ $labels.node }}, pod={{ $labels.pod }})"
+            description: "csi-plugin RSS on node {{ $labels.node }} is {{ $value | humanize1024 }}B (limit 512MiB)."
+
+        - alert: OSSCSIHighGoroutines
+          expr: max by (cluster, job, pod) (go_goroutines{job=~"oss-csi-(controller|plugin)"}) > 1000
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "OSS CSI goroutines > 1000 (cluster={{ $labels.cluster }}, job={{ $labels.job }}, pod={{ $labels.pod }})"
+            description: "Goroutine count is {{ $value }}; check for blocked CSI gRPC calls or leaked watches."
+
+    - name: oss-csi.fuse-health
+      rules:
+        - alert: OSSWatchdogTargetDown
+          expr: up{job="oss-watchdog"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "OSS Watchdog target down (cluster={{ $labels.cluster }})"
+            description: "Prometheus cannot scrape oss-watchdog for >2m; FUSE Pod reconciliation and sync canary visibility are lost."
+
+        - alert: OSSFuseFakeRunningWorkspaces
+          expr: max by (cluster) (oss_watchdog_fake_running_workspaces) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Fake Running Workspaces detected (cluster={{ $labels.cluster }}, count={{ $value }})"
+            description: "{{ $value }} Running Workspace(s) have a missing, NotReady, or OOMKilled ossfs FUSE Pod; inspect Portal -> OSS 存储 to locate affected Workspaces."
+
+        - alert: OSSFusePodOOMDetected
+          expr: max by (cluster) (oss_watchdog_fuse_pods_total{phase="oom_killed"}) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "ossfs FUSE Pod OOMKilled detected (cluster={{ $labels.cluster }}, count={{ $value }})"
+            description: "{{ $value }} FUSE Pod(s) in ack-csi-fuse hit OOMKilled; check deploy/oss/csi-plugin-fuse-configmap.yaml and noisy-neighbor Top-10 dashboard."
+
+        - alert: OSSFuseOrphanPodsHigh
+          expr: max by (cluster) (oss_watchdog_orphan_fuse_pods) > 10
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Orphan ossfs FUSE Pods accumulating (cluster={{ $labels.cluster }}, count={{ $value }})"
+            description: "{{ $value }} orphan FUSE Pods remain in ack-csi-fuse for >15m; review Portal -> OSS 存储 for safe fail-closed cleanup."
+
+        - alert: OSSVolumeAttachmentStuck
+          expr: sum by (cluster, direction) (oss_watchdog_volume_attachments_stuck) > 0
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "OSS VolumeAttachment stuck ({{ $labels.direction }}, cluster={{ $labels.cluster }})"
+            description: "{{ $value }} OSS VolumeAttachment(s) stuck in {{ $labels.direction }} for >60s; check csi-controller-oss and target node csi-plugin-oss."
+
+        - alert: OSSFuseLogErrorsSpike
+          expr: sum by (cluster, category) (rate(oss_watchdog_fuse_log_errors_total[5m])) > 0
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ossfs error logs detected ({{ $labels.category }}, cluster={{ $labels.cluster }})"
+            description: "Unhealthy FUSE Pod logs match {{ $labels.category }} at {{ $value | printf \"%.2f\" }}/s."
+
+        - alert: OSSFuseNodeMemoryHigh
+          expr: sum by (cluster, node) (container_memory_working_set_bytes{namespace="ack-csi-fuse", container!=""}) > 8589934592
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Total FUSE Pod memory on node {{ $labels.node }} > 8GiB (cluster={{ $labels.cluster }})"
+            description: "Aggregate ossfs working set on {{ $labels.node }} reached {{ $value | humanize1024 }}B; check Top-10 noisy neighbors."
+
+    - name: oss-csi.canary
+      rules:
+        - alert: OSSSyncCanaryFailed
+          expr: min by (cluster) (oss_canary_success) == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "End-to-end OSS sync canary failed (cluster={{ $labels.cluster }})"
+            description: "FUSE -> OSS write & direct OSS SHA-256 verification failed; data sync to OSS may be impaired."
+
+        - alert: OSSSyncCanaryStale
+          expr: (time() - max by (cluster) (oss_canary_last_success_timestamp_seconds)) > 600
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "End-to-end OSS sync canary stale > 10m (cluster={{ $labels.cluster }})"
+            description: "Last successful OSS sync canary was {{ $value | printf \"%.0f\" }}s ago (expected every 2m)."
+
+        - alert: OSSSyncCanarySlow
+          expr: histogram_quantile(0.95, sum by (le, cluster, step) (rate(oss_canary_step_duration_seconds_bucket{phase="verify"}[10m]))) > 10
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "OSS sync canary verification P95 > 10s (cluster={{ $labels.cluster }}, step={{ $labels.step }})"
+            description: "ossfs flush-to-OSS visibility latency P95 reached {{ $value | printf \"%.2f\" }}s for {{ $labels.step }}."

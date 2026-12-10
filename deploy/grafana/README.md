@@ -6,10 +6,11 @@
 
 - `dashboards/workspace-operator.json`：Grafana 看板 **「Workspace Operator - 规模与调谐水位」**。
 - `dashboards/workspace-gateway.json`：Grafana 专属看板 **「Workspace Gateway - 统一入口网关与实例分布」**（支持 `$cluster` 与 `$pod` 筛选，按 4 个副本拆分展示负载均衡、路由表一致性、状态码/延迟与 Go 进程资源）。
+- `dashboards/oss-csi-storage.json`：Grafana 专属看板 **「OSS CSI Storage - 存储控制面、节点插件与挂载链路」**（覆盖 `csi-controller-oss` / `external-oss-attacher` / `csi-plugin-oss` 与 Operator PVC/启动耗时联动）。
 
 > **接入 Prometheus 的完整操作步骤**（ServiceMonitor / 原生 scrape_configs /
 > 集群外 Prometheus、验证与排错）见 **`../prometheus/README.md`** 及同目录的
-> `servicemonitor.yaml`、`prometheus-scrape.yaml`、`recording-rules.yaml`。
+> `servicemonitor.yaml`、`prometheus-scrape.yaml`、`recording-rules.yaml`、`alert-rules-oss-csi.yaml`。
 > 下面这节只保留最简抓取要点。
 
 ## 抓取配置

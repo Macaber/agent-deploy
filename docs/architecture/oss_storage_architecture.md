@@ -16,7 +16,7 @@
 | “关闭工作空间”做了什么？ | API 将 `spec.stopped=true`，Controller 把 Deployment 副本数缩到 0，删除 Pod；PVC/PV 保留，OSS 数据不删除 |
 | 四组件分别是什么？ | `csi-controller-oss`（控制面）、`csi-plugin-oss`（节点面）、`ossfs FUSE Pod`（数据面客户端）、`Workspace Pod`（数据消费者） |
 | `csi-plugin-oss` 做什么？ | 向 kubelet 注册驱动、执行 NodePublish/Unpublish 等节点侧 CSI RPC、把 FUSE 挂载点 bind-mount 进 Workspace Pod；**不跑 ossfs、不直接连 OSS** |
-| 为什么关闭有风险？ | Pod 的 `terminationGracePeriodSeconds` 只有 **2 秒**，且没有 preStop flush 钩子；ossfs 是异步上传 |
+| 为什么关闭有风险？ | Pod 此前 `terminationGracePeriodSeconds` 只有 2 秒；现已默认放宽至 **10 秒**（可通过 `--workspace-termination-grace-period-seconds` 配置），故意不加 `preStop sync` 而依赖进程收到 `SIGTERM` 后主动写完并 `close()` 文件 |
 
 ---
 
@@ -83,7 +83,7 @@ Workspace Pod 写 /workspace
 
 | 组件 | 类型 / 位置 | 职责 | 生命周期 |
 |---|---|---|---|
-| `csi-controller-oss` | Deployment，1 副本，`default` 命名空间 | CSI 控制面：处理 Attach/Detach、扩容协调，**创建/删除 FUSE Pod** | 集群级常驻 |
+| `csi-controller-oss` | Deployment，2 副本（Leader 选举），`default` 命名空间 | CSI 控制面：处理 Attach/Detach、扩容协调，**创建/删除 FUSE Pod** | 集群级常驻 |
 | `csi-plugin-oss` | DaemonSet，**每个节点 1 个**，`default` 命名空间 | CSI 节点面：向 kubelet 注册驱动、执行 NodeStage/NodePublish/NodeUnpublish、bind-mount | 节点级常驻 |
 | ossfs（FUSE Pod） | Pod，**每个卷 1 个**，`ack-csi-fuse` 命名空间 | 数据面客户端：运行 **ossfs 1.0**，挂载 Bucket 子路径，负责读写和上传 | 跟随卷的 attach/detach |
 | `Workspace Pod` | 用户工作空间 Pod | 数据消费者：只看到 `/workspace`、`/data` 等挂载点，**不直接连 OSS** | 跟随 Workspace 启停 |
@@ -152,7 +152,7 @@ PVC/PV 保留（reclaimPolicy: Retain），OSS 数据不动
 |---|---|
 | `csi-plugin-oss` 某节点异常 | 该节点上新 Pod 的卷无法 NodePublish → 卡在 `ContainerCreating`；删除中的 Pod 可能卡在 `Terminating`；容量统计缺失。**已挂载的 I/O 通常继续**，因为数据路径是内核 FUSE ↔ FUSE Pod |
 | FUSE Pod 异常 | 对应 Workspace 的 `/workspace` 出现 I/O 错误，直到 Controller 重建 FUSE Pod；ossfs 本地缓存可能丢失 |
-| `csi-controller-oss` 异常 | 已有挂载不受影响；新 Workspace 无法 attach/启动，已停止 Workspace 的 FUSE Pod 也无法及时回收。当前清单为 **1 副本**，生产建议至少 2 副本 + leader election |
+| `csi-controller-oss` 异常 | 已有挂载不受影响；单副本故障时由 `external-oss-attacher` Leader 选举自动接管；双副本均不可用时新 Workspace 无法 attach/启动，已停止 Workspace 的 FUSE Pod 也无法及时回收 |
 | `Workspace Pod` 异常 | 只影响自身，底层 FUSE 与 OSS 数据不受影响 |
 
 ### 3.5 容易混淆的点
@@ -282,7 +282,7 @@ ls /var/lib/kubelet/plugins_registry | grep oss
 4. Deployment 缩容到 0，Pod 被删除
 5. PVC/PV 是 `Retain`，**不会删数据**
 
-关键点：Pod 的 **`terminationGracePeriodSeconds` 只有 2 秒**（`internal/controller/workspace_controller.go:1143`、`:1209-1210`），而且**没有 preStop 钩子、没有 `sync`/fsync 动作**。2 秒后容器收到 SIGKILL。
+关键点：Pod 的 `terminationGracePeriodSeconds` 默认为 **10 秒**（`internal/controller/workspace_controller.go`，可通过 `--workspace-termination-grace-period-seconds` 调整，历史版本曾为 2 秒），**有意不配置 `preStop sync` 钩子**——关键在于让工作空间容器主进程在收到 `SIGTERM` 后有充足时间完成写入并正常 `close()` 文件触发 ossfs 上传，超时后仍会收到 `SIGKILL`。
 
 ### 5.2 ossfs 的写入/上传语义
 
@@ -299,7 +299,7 @@ ossfs 是 FUSE 文件系统，**写入是异步的**：
 | 场景 | 风险 | 原因 |
 |---|---|---|
 | 编辑器正常保存（文件已 close） | 低 | ossfs 在 close 时触发上传；Pod 删除时先 unmount flush |
-| 程序仍持有 fd / 没有 flush | 中高 | 2 秒宽限后 SIGKILL，用户态缓冲可能丢失 |
+| 程序仍持有 fd / 没有 flush | 中 | 若超过 `terminationGracePeriodSeconds`（默认 10 秒）仍未退出则触发 `SIGKILL`，用户态缓冲可能丢失 |
 | 正在复制大文件 / 编译产物还在写 | 中高 | 异步上传未完成就被中断，尾部可能缺失 |
 | FUSE Pod 在缓存上传完成前被回收 | 中高 | 缓存中的数据丢失 |
 | 已正常保存，停完立刻重新唤醒 | 低 | 数据在 OSS；元数据缓存可能短暂显示旧 stat，不是数据丢失 |
@@ -319,10 +319,9 @@ ossfs 是 FUSE 文件系统，**写入是异步的**：
 
 **平台侧（想彻底消除窗口）：**
 
-1. 把 `TerminationGracePeriodSeconds` 从 2 调大（如 10~30），给 ossfs 留出 flush 时间。
-2. 增加 preStop hook 执行 `sync -f /workspace`（或 `sync`），覆盖多数场景。
-3. 停止前等待 ossfs 上传队列清空（需在 FUSE Pod 侧实现，当前代码没有）。
-4. 避免在停止后立即清理节点缓存或强制删除 FUSE Pod。
+1. 默认已将 `TerminationGracePeriodSeconds` 从 `2` 调大至 `10`（可通过 `--workspace-termination-grace-period-seconds` 按需调大至 15~30，或升级过渡期临时钉在 `2` 避免存量 Pod 滚动重建）；故意不加 `preStop sync` 钩子（`sync` 对未 `close` 的应用态缓冲无效）。
+2. 停止前等待 ossfs 上传队列清空（需在 FUSE Pod 侧实现，当前代码没有）。
+3. 避免在停止后立即清理节点缓存或强制删除 FUSE Pod。
 
 ### 5.5 idleTimeout 自动休眠也是同一条路径
 
@@ -341,7 +340,7 @@ ossfs 是 FUSE 文件系统，**写入是异步的**：
 kubectl -n default get ds csi-plugin-oss -o wide
 kubectl -n default get pods -l app=csi-plugin-oss -o wide
 
-# 控制面：1 副本 Ready
+# 控制面：2 副本 Ready（含 Leader 选举）
 kubectl -n default get deploy csi-controller-oss
 
 # 每个卷一个 FUSE Pod
@@ -396,7 +395,7 @@ kubectl get workspace ws-<id> -o jsonpath='{.status.phase}'
 | PV 子路径 `/workspaces/<ws>` | `internal/controller/workspace_controller.go:549` |
 | 容器 `/workspace` 挂载 | `internal/controller/workspace_controller.go:968-1001` |
 | 副本数计算（Stopped/IdleTimeout） | `internal/controller/workspace_controller.go:1298-1318` |
-| 2 秒终止宽限 | `internal/controller/workspace_controller.go:1143`、`:1209-1210` |
+| 终止宽限配置（默认 10 秒，可配） | `internal/controller/workspace_controller.go`、`cmd/main.go`（`--workspace-termination-grace-period-seconds`） |
 | 删除 Workspace 不清理 PV/PVC | `internal/controller/workspace_controller.go:164-169` |
 | 停止接口 | `cmd/api-server/main.go:903-948` |
 | 前端停止调用 | `web/portal/src/lib/api.ts:84-86`、`web/portal/src/store.ts:539-546` |
@@ -424,3 +423,4 @@ kubectl get workspace ws-<id> -o jsonpath='{.status.phase}'
 |---|---|
 | 2026-11-03 | 初版：整理 OSS 同步机制、四组件关系、Node Plugin 详解与关闭工作空间影响 |
 | 2026-11-04 | 补充方案定位：OSS + ossfs 1.0 为唯一生产方案；ACK 部署包暂不启用；NAS/Local 降为附录 |
+| 2026-12-08 | `csi-controller-oss` 升级 2 副本与探针/指标暴露；`TerminationGracePeriodSeconds` 改为可配置（默认 10s，不配置 `preStop sync`） |

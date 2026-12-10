@@ -1,0 +1,24 @@
+# 高并发场景下的 ossfs FUSE Pod 资源防爆模板（csi-plugin ConfigMap）。
+#
+# 说明：
+#   1. alibaba-cloud-csi-driver 在 default 命名空间读取名为 csi-plugin 的 ConfigMap，
+#      其中 fuse-ossfs 键用于约束后续新建/重启的 ack-csi-fuse Pod 资源规格与行为；
+#   2. 该配置**不会重启或中断存量正在运行的 Workspace / FUSE Pod**，仅对新建或重新唤醒的卷生效；
+#   3. 内存上限建议结合 storageclass.yaml 的 max_stat_cache_size=100000（约占 100~300Mi）与
+#      并发大文件上传场景，设置 limits.memory=1Gi，防止单个噪邻 FUSE Pod 无限膨胀打垮整机。
+#
+# 应用并使新挂载生效（不影响存量已挂载 I/O）：
+#   kubectl apply -f deploy/oss/csi-plugin-fuse-configmap.yaml
+#   kubectl -n default rollout restart ds/csi-plugin-oss deploy/csi-controller-oss
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: csi-plugin
+  namespace: default
+data:
+  fuse-ossfs: |
+    cpu-request=50m
+    cpu-limit=1
+    memory-request=128Mi
+    memory-limit=1Gi
+    mime-support=true

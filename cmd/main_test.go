@@ -306,3 +306,16 @@ func TestCacheSyncCheck(t *testing.T) {
 		t.Fatalf("expected readyz cache-sync check to pass after cache sync, got %v", err)
 	}
 }
+
+func TestValidateTerminationGracePeriodSeconds(t *testing.T) {
+	for _, bad := range []int64{-10, -1, 0} {
+		if err := validateTerminationGracePeriodSeconds(bad); err == nil {
+			t.Errorf("validateTerminationGracePeriodSeconds(%d) = nil, want error", bad)
+		}
+	}
+	for _, good := range []int64{2, 10, 30} {
+		if err := validateTerminationGracePeriodSeconds(good); err != nil {
+			t.Errorf("validateTerminationGracePeriodSeconds(%d) = %v, want nil", good, err)
+		}
+	}
+}

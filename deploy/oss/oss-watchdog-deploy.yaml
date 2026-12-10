@@ -1,0 +1,253 @@
+# OSS Watchdog：OSS CSI 四组件状态对账、端到端同步金丝雀探针与孤儿 FUSE Pod 安全清理服务。
+#
+# 安全边界：
+#   1. ClusterRole 严格只读，绝不具备任何 delete 权限，不删除/重建业务 Workspace Pod；
+#   2. 仅在 ack-csi-fuse 命名空间通过命名空间 Role 授予 pods delete 权限，且代码强制 4 道 fail-closed 门禁；
+#   3. 金丝雀测试卷子路径隔离在 /.oss-canary，绝不接触 /workspaces/ 用户目录。
+#
+# 部署前请按需修改：
+#   - PersistentVolume/oss-watchdog-canary-pv 中的 volumeAttributes.bucket 与 url（与 StorageClass alicloud-oss 一致）
+#   - Deployment env 中的 PROMETHEUS_URL（不配时孤儿 FUSE 清理会安全拒绝，仅保留观测与探活功能）
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: oss-watchdog
+  namespace: agent-deploy-system
+  labels:
+    app.kubernetes.io/name: oss-watchdog
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: oss-watchdog-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "persistentvolumes", "persistentvolumeclaims"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "daemonsets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses", "volumeattachments"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["ai.example.com"]
+    resources: ["workspaces"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: oss-watchdog-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: oss-watchdog-reader
+subjects:
+  - kind: ServiceAccount
+    name: oss-watchdog
+    namespace: agent-deploy-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: oss-watchdog-oss-secret
+  namespace: default
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["oss-secret"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: oss-watchdog-oss-secret
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: oss-watchdog-oss-secret
+subjects:
+  - kind: ServiceAccount
+    name: oss-watchdog
+    namespace: agent-deploy-system
+---
+# 仅授予 ack-csi-fuse 命名空间下 FUSE Pod 的删除权限，绝不允许跨命名空间删除业务 Pod。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: oss-watchdog-fuse-cleanup
+  namespace: ack-csi-fuse
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: oss-watchdog-fuse-cleanup
+  namespace: ack-csi-fuse
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: oss-watchdog-fuse-cleanup
+subjects:
+  - kind: ServiceAccount
+    name: oss-watchdog
+    namespace: agent-deploy-system
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: oss-watchdog-canary-pv
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: alicloud-oss
+  csi:
+    driver: ossplugin.csi.alibabacloud.com
+    volumeHandle: oss-watchdog-canary-pv-handle
+    nodePublishSecretRef:
+      name: oss-secret
+      namespace: default
+    controllerPublishSecretRef:
+      name: oss-secret
+      namespace: default
+    volumeAttributes:
+      bucket: "your-user-workspaces-bucket"
+      url: "http://oss-cn-hangzhou-internal.aliyuncs.com"
+      path: "/.oss-canary"
+      otherOpts: "-o max_stat_cache_size=10000 -o allow_other -o uid=10001,gid=10001,umask=022"
+      fuseType: "ossfs"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: oss-watchdog-canary-pvc
+  namespace: agent-deploy-system
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 1Gi
+  volumeName: oss-watchdog-canary-pv
+  storageClassName: alicloud-oss
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oss-watchdog
+  namespace: agent-deploy-system
+  labels:
+    app.kubernetes.io/name: oss-watchdog
+    app.kubernetes.io/component: monitoring
+spec:
+  replicas: 1
+  # Recreate 避免旧 Pod 尚未释放 FUSE 挂载时新 Pod 并发写同路径。
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: oss-watchdog
+  template:
+    metadata:
+      labels:
+        # 禁止打 app.kubernetes.io/managed-by=workspace-operator，避免被 Workspace 网络隔离策略拦截。
+        app.kubernetes.io/name: oss-watchdog
+        app.kubernetes.io/component: monitoring
+    spec:
+      serviceAccountName: oss-watchdog
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: oss-watchdog
+          image: oss-watchdog:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          env:
+            - name: CLUSTER_NAME
+              value: "prod"
+            - name: OSS_STORAGE_CLASS
+              value: "alicloud-oss"
+            - name: CANARY_MOUNT_DIR
+              value: "/canary-mount"
+            - name: CANARY_PREFIX
+              value: ".oss-canary"
+            - name: CANARY_INTERVAL
+              value: "2m"
+            - name: RECONCILE_INTERVAL
+              value: "30s"
+            - name: ORPHAN_MIN_AGE
+              value: "5m"
+            # 填写外部 Prometheus 查询地址（如 http://prometheus.monitoring.svc:9090）以启用孤儿 Pod 流量零值校验；
+            # 留空或不可达时 fail-closed，拒绝页面清理孤儿 FUSE Pod。
+            - name: PROMETHEUS_URL
+              value: ""
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 300m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: canary-oss
+              mountPath: /canary-mount
+      volumes:
+        - name: canary-oss
+          persistentVolumeClaim:
+            claimName: oss-watchdog-canary-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: oss-watchdog
+  namespace: agent-deploy-system
+  labels:
+    app.kubernetes.io/name: oss-watchdog
+    app.kubernetes.io/component: monitoring
+spec:
+  selector:
+    app.kubernetes.io/name: oss-watchdog
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+      protocol: TCP

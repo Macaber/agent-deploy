@@ -13,7 +13,12 @@ metadata:
   name: csi-controller-oss
   namespace: default
 spec:
-  replicas: 1
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: csi-controller-oss
@@ -23,6 +28,15 @@ spec:
         app: csi-controller-oss
     spec:
       serviceAccountName: csi-oss-admin
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: csi-controller-oss
       tolerations:
         - operator: Exists
       containers:
@@ -35,7 +49,39 @@ spec:
             - "--run-node-service=false"
             - "--endpoint=unix://csi/csi.sock"
             - "--nodeid=$(KUBE_NODE_NAME)"
+          ports:
+            - name: healthz
+              containerPort: 11270
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+              scheme: HTTP
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 5
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+              scheme: HTTP
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
           env:
+            # 启用 provisioner/controller 侧内置 /healthz 与 /metrics HTTP 服务（端口 11270）
+            - name: SERVICE_TYPE
+              value: "provisioner"
             # FUSE Pod 镜像默认解析为 registry-cn-hangzhou.ack.aliyuncs.com/acs/csi-ossfs:v1.91.11.ack.1-f3157f4
             # （公开可拉）。显式指定 DEFAULT_REGISTRY，避免依赖 ECS metadata 推断 region
             # 而回落到 VPC 内网 registry。
@@ -69,9 +115,57 @@ spec:
             - "--v=2"
             - "--csi-address=/csi/csi.sock"
             - "--leader-election=true"
+            - "--http-endpoint=:8080"
+          ports:
+            - name: metrics
+              containerPort: 8080
+              protocol: TCP
+          livenessProbe:
+            tcpSocket:
+              port: metrics
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 5
+          readinessProbe:
+            tcpSocket:
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
           volumeMounts:
             - name: plugin-dir
               mountPath: /csi
       volumes:
         - name: plugin-dir
           emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: csi-controller-oss-metrics
+  namespace: default
+  labels:
+    app: csi-controller-oss
+    app.kubernetes.io/component: oss-csi-metrics
+spec:
+  clusterIP: None
+  selector:
+    app: csi-controller-oss
+  ports:
+    - name: attacher-metrics
+      port: 8080
+      targetPort: metrics
+      protocol: TCP
+    - name: driver-metrics
+      port: 11270
+      targetPort: healthz
+      protocol: TCP

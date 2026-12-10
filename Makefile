@@ -163,6 +163,13 @@ GATEWAY_PLATFORM ?= linux/amd64
 docker-build-workspace-gateway: ## Build the unified workspace-gateway image.
 	$(CONTAINER_TOOL) build --platform $(GATEWAY_PLATFORM) -f Dockerfile.workspace-gateway -t $(GATEWAY_IMG) .
 
+OSS_WATCHDOG_IMG ?= oss-watchdog:latest
+OSS_WATCHDOG_PLATFORM ?= linux/amd64
+
+.PHONY: docker-build-oss-watchdog
+docker-build-oss-watchdog: ## Build the oss-watchdog image.
+	$(CONTAINER_TOOL) build --platform $(OSS_WATCHDOG_PLATFORM) -f Dockerfile.oss-watchdog -t $(OSS_WATCHDOG_IMG) .
+
 ##@ Build & save images (docker build --platform + docker save to deploy/)
 
 # Shared knobs for the convenience targets below.
@@ -185,6 +192,13 @@ workspace-gateway: ## Build workspace-gateway:<VERSION> (linux/amd64) and save t
 	@mkdir -p $(IMAGE_DIR)
 	$(CONTAINER_TOOL) save -o $(IMAGE_DIR)/workspace-gateway.tar workspace-gateway:$(VERSION)
 	@echo ">> built workspace-gateway:$(VERSION) -> $(IMAGE_DIR)/workspace-gateway.tar"
+
+.PHONY: oss-watchdog
+oss-watchdog: ## Build oss-watchdog:<VERSION> (linux/amd64) and save to deploy/oss-watchdog.tar
+	$(CONTAINER_TOOL) build --platform $(PLATFORM) -f Dockerfile.oss-watchdog -t oss-watchdog:$(VERSION) .
+	@mkdir -p $(IMAGE_DIR)
+	$(CONTAINER_TOOL) save -o $(IMAGE_DIR)/oss-watchdog.tar oss-watchdog:$(VERSION)
+	@echo ">> built oss-watchdog:$(VERSION) -> $(IMAGE_DIR)/oss-watchdog.tar"
 
 .PHONY: api-server
 # api-server embeds cmd/api-server/portal.html (a prebuilt Vite bundle). Rebuild

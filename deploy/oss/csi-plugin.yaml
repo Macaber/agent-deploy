@@ -100,6 +100,10 @@ metadata:
   name: csi-plugin-oss
   namespace: default
 spec:
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: csi-plugin-oss
@@ -122,6 +126,27 @@ spec:
             - "--v=2"
             - "--csi-address=/csi/csi.sock"
             - "--kubelet-registration-path=/var/lib/kubelet/csi-plugins/ossplugin.csi.alibabacloud.com/csi.sock"
+            - "--http-endpoint=:9809"
+          ports:
+            - name: reg-healthz
+              containerPort: 9809
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: reg-healthz
+              scheme: HTTP
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 5
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
           volumeMounts:
             - name: plugin-dir
               mountPath: /csi
@@ -140,7 +165,39 @@ spec:
             # 节点插件只跑 node service；controller service 由 csi-controller 提供
             - "--run-controller-service=false"
             - "--run-node-service=true"
+          ports:
+            - name: metrics
+              containerPort: 11260
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+              scheme: HTTP
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 5
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+              scheme: HTTP
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
           env:
+            # 启用节点插件内置 /healthz 与 /metrics HTTP 服务（端口 11260）
+            - name: SERVICE_TYPE
+              value: "plugin"
             # 专有云/内网 OSS 开关：禁止 driver 改写 URL、不强制 https://，
             # 让 ossfs 使用默认的 http 协议（内网环境必须为 true，与 controller 保持一致）
             - name: PRIVATE_CLOUD_TAG
@@ -207,3 +264,21 @@ spec:
           hostPath:
             path: /
             type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: csi-plugin-oss-metrics
+  namespace: default
+  labels:
+    app: csi-plugin-oss
+    app.kubernetes.io/component: oss-csi-metrics
+spec:
+  clusterIP: None
+  selector:
+    app: csi-plugin-oss
+  ports:
+    - name: metrics
+      port: 11260
+      targetPort: metrics
+      protocol: TCP

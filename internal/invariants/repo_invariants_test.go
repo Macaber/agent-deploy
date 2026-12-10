@@ -18,6 +18,7 @@ package invariants_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -32,6 +33,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/util/yaml"
@@ -498,4 +500,409 @@ func readServicePortNames(t *testing.T, manifestPath, serviceName string) map[st
 	}
 	t.Fatalf("Service %s not found in %s", serviceName, manifestPath)
 	return nil
+}
+
+// TestOSSCSIManifestAndMonitoringInvariants enforces HA, health probes, resource bounds,
+// metrics endpoints, alert rules, and Grafana dashboard validity for OSS CSI Phase 1.
+func TestOSSCSIManifestAndMonitoringInvariants(t *testing.T) {
+	root := repoRoot(t)
+
+	// 1. Validate csi-controller.yaml
+	ctrlRaw, err := os.ReadFile(filepath.Join(root, "deploy/oss/csi-controller.yaml"))
+	if err != nil {
+		t.Fatalf("read csi-controller.yaml: %v", err)
+	}
+	ctrlDep := decodeDeploymentByName(t, ctrlRaw, "csi-controller-oss")
+	if ctrlDep.Spec.Replicas == nil || *ctrlDep.Spec.Replicas != 2 {
+		t.Errorf("csi-controller-oss replicas = %v, want 2", ctrlDep.Spec.Replicas)
+	}
+	csiCtrl := findContainer(t, ctrlDep.Spec.Template.Spec.Containers, "csi-controller")
+	if v, ok := envToMap(csiCtrl.Env)["SERVICE_TYPE"]; !ok || v.Value != "provisioner" {
+		t.Errorf("csi-controller SERVICE_TYPE = %+v, want provisioner", v)
+	}
+	if csiCtrl.LivenessProbe == nil || csiCtrl.ReadinessProbe == nil {
+		t.Errorf("csi-controller must define both livenessProbe and readinessProbe")
+	}
+	if len(csiCtrl.Resources.Requests) == 0 || len(csiCtrl.Resources.Limits) == 0 {
+		t.Errorf("csi-controller must define resource requests and limits")
+	}
+	attacher := findContainer(t, ctrlDep.Spec.Template.Spec.Containers, "external-oss-attacher")
+	if !hasStringArg(attacher.Args, "--leader-election=true") || !hasStringArg(attacher.Args, "--http-endpoint=:8080") {
+		t.Errorf("external-oss-attacher args %v must include --leader-election=true and --http-endpoint=:8080", attacher.Args)
+	}
+	if attacher.LivenessProbe == nil || attacher.ReadinessProbe == nil {
+		t.Errorf("external-oss-attacher must define both livenessProbe and readinessProbe")
+	}
+	if len(attacher.Resources.Requests) == 0 || len(attacher.Resources.Limits) == 0 {
+		t.Errorf("external-oss-attacher must define resource requests and limits")
+	}
+
+	// 2. Validate csi-plugin.yaml
+	plugRaw, err := os.ReadFile(filepath.Join(root, "deploy/oss/csi-plugin.yaml"))
+	if err != nil {
+		t.Fatalf("read csi-plugin.yaml: %v", err)
+	}
+	plugDS := decodeDaemonSetByName(t, plugRaw, "csi-plugin-oss")
+	reg := findContainer(t, plugDS.Spec.Template.Spec.Containers, "driver-registrar")
+	if !hasStringArg(reg.Args, "--http-endpoint=:9809") {
+		t.Errorf("driver-registrar args %v must include --http-endpoint=:9809", reg.Args)
+	}
+	if reg.LivenessProbe == nil {
+		t.Errorf("driver-registrar must define livenessProbe")
+	}
+	if len(reg.Resources.Requests) == 0 || len(reg.Resources.Limits) == 0 {
+		t.Errorf("driver-registrar must define resource requests and limits")
+	}
+	csiPlug := findContainer(t, plugDS.Spec.Template.Spec.Containers, "csi-plugin")
+	if v, ok := envToMap(csiPlug.Env)["SERVICE_TYPE"]; !ok || v.Value != "plugin" {
+		t.Errorf("csi-plugin SERVICE_TYPE = %+v, want plugin", v)
+	}
+	if csiPlug.LivenessProbe == nil || csiPlug.ReadinessProbe == nil {
+		t.Errorf("csi-plugin must define both livenessProbe and readinessProbe")
+	}
+	if len(csiPlug.Resources.Requests) == 0 || len(csiPlug.Resources.Limits) == 0 {
+		t.Errorf("csi-plugin must define resource requests and limits")
+	}
+
+	// 2b. Verify metrics Services, unique container port names, Service targetPort resolution, and prometheus-agent scrape config alignment
+	ctrlSvcPorts := readServicePortNames(t, filepath.Join(root, "deploy/oss/csi-controller.yaml"), "csi-controller-oss-metrics")
+	for _, want := range []string{"attacher-metrics", "driver-metrics"} {
+		if !ctrlSvcPorts[want] {
+			t.Errorf("Service csi-controller-oss-metrics missing port %q", want)
+		}
+	}
+	verifyPodUniquePortsAndServiceTargets(t, "csi-controller-oss", ctrlDep.Spec.Template.Spec.Containers,
+		decodeServiceByName(t, ctrlRaw, "csi-controller-oss-metrics"),
+		map[string]int32{
+			"attacher-metrics": 8080,
+			"driver-metrics":   11270,
+		},
+	)
+	plugSvcPorts := readServicePortNames(t, filepath.Join(root, "deploy/oss/csi-plugin.yaml"), "csi-plugin-oss-metrics")
+	if !plugSvcPorts["metrics"] {
+		t.Errorf("Service csi-plugin-oss-metrics missing port %q", "metrics")
+	}
+	verifyPodUniquePortsAndServiceTargets(t, "csi-plugin-oss", plugDS.Spec.Template.Spec.Containers,
+		decodeServiceByName(t, plugRaw, "csi-plugin-oss-metrics"),
+		map[string]int32{
+			"metrics": 11260,
+		},
+	)
+	agentRaw, err := os.ReadFile(filepath.Join(root, "deploy/prometheus/prometheus-agent-deploy.yaml"))
+	if err != nil {
+		t.Fatalf("read prometheus-agent-deploy.yaml: %v", err)
+	}
+	agentText := string(agentRaw)
+	for _, token := range []string{
+		"csi-controller-oss-metrics",
+		"attacher-metrics",
+		"driver-metrics",
+		"csi-plugin-oss-metrics",
+		"metrics",
+		"oss-watchdog",
+	} {
+		if !strings.Contains(agentText, token) {
+			t.Errorf("prometheus-agent-deploy.yaml missing expected OSS CSI scrape token %q", token)
+		}
+	}
+
+	// 2c. Validate oss-watchdog-deploy.yaml RBAC safety & metrics service
+	wdRaw, err := os.ReadFile(filepath.Join(root, "deploy/oss/oss-watchdog-deploy.yaml"))
+	if err != nil {
+		t.Fatalf("read oss-watchdog-deploy.yaml: %v", err)
+	}
+	wdPorts := readServicePortNames(t, filepath.Join(root, "deploy/oss/oss-watchdog-deploy.yaml"), "oss-watchdog")
+	if !wdPorts["metrics"] || !wdPorts["http"] {
+		t.Errorf("Service oss-watchdog missing expected http/metrics ports, got %v", wdPorts)
+	}
+	validateOSSWatchdogRBAC(t, wdRaw)
+
+	// 2d. Validate csi-plugin-fuse-configmap.yaml
+	cmRaw, err := os.ReadFile(filepath.Join(root, "deploy/oss/csi-plugin-fuse-configmap.yaml"))
+	if err != nil {
+		t.Fatalf("read csi-plugin-fuse-configmap.yaml: %v", err)
+	}
+	var cm corev1.ConfigMap
+	if err := sigsyaml.Unmarshal(cmRaw, &cm); err != nil {
+		t.Fatalf("unmarshal csi-plugin-fuse-configmap.yaml: %v", err)
+	}
+	if cm.Kind != "ConfigMap" || cm.Data["fuse-ossfs"] == "" {
+		t.Errorf("csi-plugin-fuse-configmap.yaml must be a ConfigMap with non-empty fuse-ossfs key")
+	}
+
+	// 3. Validate alert-rules-oss-csi.yaml
+	alertRaw, err := os.ReadFile(filepath.Join(root, "deploy/prometheus/alert-rules-oss-csi.yaml"))
+	if err != nil {
+		t.Fatalf("read alert-rules-oss-csi.yaml: %v", err)
+	}
+	var promRule struct {
+		Kind string `json:"kind"`
+		Spec struct {
+			Groups []struct {
+				Name  string `json:"name"`
+				Rules []any  `json:"rules"`
+			} `json:"groups"`
+		} `json:"spec"`
+	}
+	if err := sigsyaml.Unmarshal(alertRaw, &promRule); err != nil {
+		t.Fatalf("unmarshal alert-rules-oss-csi.yaml: %v", err)
+	}
+	if promRule.Kind != "PrometheusRule" {
+		t.Errorf("alert-rules-oss-csi.yaml kind = %q, want PrometheusRule", promRule.Kind)
+	}
+	if len(promRule.Spec.Groups) == 0 {
+		t.Errorf("alert-rules-oss-csi.yaml spec.groups must not be empty")
+	}
+	groupNames := make(map[string]bool, len(promRule.Spec.Groups))
+	for _, g := range promRule.Spec.Groups {
+		groupNames[g.Name] = true
+	}
+	for _, wantGroup := range []string{"oss-csi.availability", "oss-csi.operations", "oss-csi.resources", "oss-csi.fuse-health", "oss-csi.canary"} {
+		if !groupNames[wantGroup] {
+			t.Errorf("alert-rules-oss-csi.yaml missing required group %q", wantGroup)
+		}
+	}
+	alertText := string(alertRaw)
+	for _, forbiddenMetric := range []string{"leader_election_master_status", "workqueue_depth", "rest_client_requests_total"} {
+		if strings.Contains(alertText, forbiddenMetric) {
+			t.Errorf("alert-rules-oss-csi.yaml must not reference non-existent csi-attacher metric %q", forbiddenMetric)
+		}
+	}
+
+	// 4. Validate Grafana dashboard oss-csi-storage.json
+	dashRaw, err := os.ReadFile(filepath.Join(root, "deploy/grafana/dashboards/oss-csi-storage.json"))
+	if err != nil {
+		t.Fatalf("read oss-csi-storage.json: %v", err)
+	}
+	var dash struct {
+		UID    string `json:"uid"`
+		Panels []any  `json:"panels"`
+	}
+	if err := json.Unmarshal(dashRaw, &dash); err != nil {
+		t.Fatalf("unmarshal oss-csi-storage.json: %v", err)
+	}
+	if dash.UID != "oss-csi-storage" {
+		t.Errorf("oss-csi-storage.json uid = %q, want oss-csi-storage", dash.UID)
+	}
+	if len(dash.Panels) == 0 {
+		t.Errorf("oss-csi-storage.json panels must not be empty")
+	}
+	dashText := string(dashRaw)
+	for _, metric := range []string{"oss_canary_success", "oss_fuse_pod_workspace_info", "csi_grpc_execution_count", "csi_grpc_execution_time_total"} {
+		if !strings.Contains(dashText, metric) {
+			t.Errorf("oss-csi-storage.json missing expected metric %q", metric)
+		}
+	}
+	for _, forbiddenMetric := range []string{"leader_election_master_status", "workqueue_depth", "workqueue_adds_total", "rest_client_requests_total"} {
+		if strings.Contains(dashText, forbiddenMetric) {
+			t.Errorf("oss-csi-storage.json must not reference non-existent csi-attacher metric %q", forbiddenMetric)
+		}
+	}
+}
+
+func validateOSSWatchdogRBAC(t *testing.T, raw []byte) {
+	t.Helper()
+	dec := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
+	foundClusterRole := false
+	foundFuseCleanupRole := false
+	for {
+		var doc map[string]any
+		err := dec.Decode(&doc)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("decode oss-watchdog-deploy.yaml: %v", err)
+		}
+		if doc == nil {
+			continue
+		}
+		switch doc["kind"] {
+		case "ClusterRole":
+			b, _ := sigsyaml.Marshal(doc)
+			var cr rbacv1.ClusterRole
+			if err := sigsyaml.Unmarshal(b, &cr); err != nil {
+				t.Fatalf("unmarshal ClusterRole: %v", err)
+			}
+			foundClusterRole = true
+			for _, rule := range cr.Rules {
+				for _, v := range rule.Verbs {
+					if v == "delete" || v == "deletecollection" || v == "*" {
+						t.Errorf("oss-watchdog ClusterRole %s must be read-only, found verb %q", cr.Name, v)
+					}
+				}
+			}
+		case "Role":
+			b, _ := sigsyaml.Marshal(doc)
+			var role rbacv1.Role
+			if err := sigsyaml.Unmarshal(b, &role); err != nil {
+				t.Fatalf("unmarshal Role: %v", err)
+			}
+			if role.Name == "oss-watchdog-fuse-cleanup" {
+				foundFuseCleanupRole = true
+				if role.Namespace != "ack-csi-fuse" {
+					t.Errorf("oss-watchdog-fuse-cleanup Role namespace = %q, want ack-csi-fuse", role.Namespace)
+				}
+				if len(role.Rules) != 1 || len(role.Rules[0].Resources) != 1 || role.Rules[0].Resources[0] != "pods" ||
+					len(role.Rules[0].Verbs) != 1 || role.Rules[0].Verbs[0] != "delete" {
+					t.Errorf("oss-watchdog-fuse-cleanup Role must grant delete ONLY on pods, got %+v", role.Rules)
+				}
+			}
+		}
+	}
+	if !foundClusterRole {
+		t.Errorf("oss-watchdog-deploy.yaml missing ClusterRole")
+	}
+	if !foundFuseCleanupRole {
+		t.Errorf("oss-watchdog-deploy.yaml missing Role oss-watchdog-fuse-cleanup")
+	}
+}
+
+func decodeDeploymentByName(t *testing.T, raw []byte, name string) appsv1.Deployment {
+	t.Helper()
+	dec := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
+	for {
+		var doc map[string]any
+		err := dec.Decode(&doc)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("decode Deployment %s: %v", name, err)
+		}
+		if doc == nil || doc["kind"] != "Deployment" {
+			continue
+		}
+		b, err := sigsyaml.Marshal(doc)
+		if err != nil {
+			t.Fatalf("remarshal Deployment %s: %v", name, err)
+		}
+		var dep appsv1.Deployment
+		if err := sigsyaml.Unmarshal(b, &dep); err != nil {
+			t.Fatalf("unmarshal Deployment %s: %v", name, err)
+		}
+		if dep.Name == name {
+			return dep
+		}
+	}
+	t.Fatalf("Deployment %s not found", name)
+	return appsv1.Deployment{}
+}
+
+func decodeDaemonSetByName(t *testing.T, raw []byte, name string) appsv1.DaemonSet {
+	t.Helper()
+	dec := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
+	for {
+		var doc map[string]any
+		err := dec.Decode(&doc)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("decode DaemonSet %s: %v", name, err)
+		}
+		if doc == nil || doc["kind"] != "DaemonSet" {
+			continue
+		}
+		b, err := sigsyaml.Marshal(doc)
+		if err != nil {
+			t.Fatalf("remarshal DaemonSet %s: %v", name, err)
+		}
+		var ds appsv1.DaemonSet
+		if err := sigsyaml.Unmarshal(b, &ds); err != nil {
+			t.Fatalf("unmarshal DaemonSet %s: %v", name, err)
+		}
+		if ds.Name == name {
+			return ds
+		}
+	}
+	t.Fatalf("DaemonSet %s not found", name)
+	return appsv1.DaemonSet{}
+}
+
+func hasStringArg(args []string, target string) bool {
+	for _, a := range args {
+		if a == target {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeServiceByName(t *testing.T, raw []byte, name string) corev1.Service {
+	t.Helper()
+	dec := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
+	for {
+		var doc map[string]any
+		err := dec.Decode(&doc)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("decode Service %s: %v", name, err)
+		}
+		if doc == nil || doc["kind"] != "Service" {
+			continue
+		}
+		b, err := sigsyaml.Marshal(doc)
+		if err != nil {
+			t.Fatalf("remarshal Service %s: %v", name, err)
+		}
+		var svc corev1.Service
+		if err := sigsyaml.Unmarshal(b, &svc); err != nil {
+			t.Fatalf("unmarshal Service %s: %v", name, err)
+		}
+		if svc.Name == name {
+			return svc
+		}
+	}
+	t.Fatalf("Service %s not found", name)
+	return corev1.Service{}
+}
+
+func verifyPodUniquePortsAndServiceTargets(
+	t *testing.T,
+	workloadName string,
+	containers []corev1.Container,
+	svc corev1.Service,
+	wantTargets map[string]int32,
+) {
+	t.Helper()
+	portByName := make(map[string]int32)
+	for _, c := range containers {
+		for _, p := range c.Ports {
+			if p.Name == "" {
+				continue
+			}
+			if prev, dup := portByName[p.Name]; dup {
+				t.Errorf("%s: duplicate container port name %q across containers (%d and %d)", workloadName, p.Name, prev, p.ContainerPort)
+			}
+			portByName[p.Name] = p.ContainerPort
+		}
+	}
+	svcPortMap := make(map[string]corev1.ServicePort, len(svc.Spec.Ports))
+	for _, sp := range svc.Spec.Ports {
+		svcPortMap[sp.Name] = sp
+	}
+	for portName, wantNum := range wantTargets {
+		sp, ok := svcPortMap[portName]
+		if !ok {
+			t.Errorf("Service %s missing port %q", svc.Name, portName)
+			continue
+		}
+		var resolved int32
+		if sp.TargetPort.Type == 0 { // Int
+			resolved = sp.TargetPort.IntVal
+		} else {
+			var found bool
+			resolved, found = portByName[sp.TargetPort.StrVal]
+			if !found {
+				t.Errorf("Service %s port %q targetPort %q does not match any container port in %s", svc.Name, portName, sp.TargetPort.StrVal, workloadName)
+				continue
+			}
+		}
+		if resolved != wantNum {
+			t.Errorf("Service %s port %q resolves to containerPort %d, want %d", svc.Name, portName, resolved, wantNum)
+		}
+	}
 }

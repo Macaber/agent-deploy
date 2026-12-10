@@ -3,6 +3,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useApp } from '@/store';
 import { EgressView } from '@/components/egress-view';
 import { BatchRestartView } from '@/components/batch-restart-view';
+import { OssStorageView } from '@/components/oss-storage-view';
 import { Header } from '@/components/header';
 import { Sidebar } from '@/components/sidebar';
 import { DirectoryView } from '@/components/directory/directory-view';
@@ -56,6 +57,8 @@ export default function App() {
                 <EgressView />
               ) : tab === 'batch' ? (
                 <BatchRestartView />
+              ) : tab === 'oss' ? (
+                <OssStorageView />
               ) : tab === 'directory' ? (
                 <DirectoryView />
               ) : (

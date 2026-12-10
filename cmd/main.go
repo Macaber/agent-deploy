@@ -134,6 +134,11 @@ func main() {
 	flag.BoolVar(&deleteDeploymentOnSleep, "delete-deployment-on-sleep", envBool("DELETE_DEPLOYMENT_ON_SLEEP"),
 		"Delete <ws>-deploy when a Workspace is Sleeping or Stopped (recreates on wakeup) to avoid retaining "+
 			"0-replica Deployments/ReplicaSets. Defaults to the DELETE_DEPLOYMENT_ON_SLEEP environment variable.")
+	var workspaceTerminationGracePeriodSeconds int64
+	flag.Int64Var(&workspaceTerminationGracePeriodSeconds, "workspace-termination-grace-period-seconds",
+		controller.DefaultWorkspaceTerminationGracePeriodSeconds,
+		"Graceful termination period in seconds for Workspace Pods before SIGKILL (must be > 0). "+
+			"Defaults to 10; can be temporarily pinned to 2 during rollout to avoid recreating running Pods.")
 	opts := zap.Options{
 		Development: false,
 	}
@@ -143,6 +148,11 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	controller.RegisterClientGoMetrics()
 	controller.SetCacheSynced(false)
+
+	if err := validateTerminationGracePeriodSeconds(workspaceTerminationGracePeriodSeconds); err != nil {
+		setupLog.Error(err, "Invalid --workspace-termination-grace-period-seconds", "value", workspaceTerminationGracePeriodSeconds)
+		os.Exit(1)
+	}
 
 	globalAllowedNamespaces, err := parseNamespaceRuleJSON(netpolAllowedNamespaces)
 	if err != nil {
@@ -282,18 +292,19 @@ func main() {
 	}
 
 	if err := (&controller.WorkspaceReconciler{
-		Client:                      mgr.GetClient(),
-		Scheme:                      mgr.GetScheme(),
-		APIReader:                   mgr.GetAPIReader(),
-		Recorder:                    mgr.GetEventRecorderFor("workspace-controller"),
-		GlobalAllowedNamespaces:     globalAllowedNamespaces,
-		MaxConcurrentReconciles:     maxConcurrentReconciles,
-		DefaultRunAsUser:            defaultRunAsUser,
-		ActiveInstancesSyncInterval: activeInstancesSyncInterval,
-		ReconciliationTimeout:       reconcileTimeout,
-		DisablePerWorkspaceIngress:  disablePerWorkspaceIngress,
-		UnifiedGatewayNamespaces:    unifiedGatewayNS,
-		DeleteDeploymentOnSleep:     deleteDeploymentOnSleep,
+		Client:                                 mgr.GetClient(),
+		Scheme:                                 mgr.GetScheme(),
+		APIReader:                              mgr.GetAPIReader(),
+		Recorder:                               mgr.GetEventRecorderFor("workspace-controller"),
+		GlobalAllowedNamespaces:                globalAllowedNamespaces,
+		MaxConcurrentReconciles:                maxConcurrentReconciles,
+		DefaultRunAsUser:                       defaultRunAsUser,
+		ActiveInstancesSyncInterval:            activeInstancesSyncInterval,
+		ReconciliationTimeout:                  reconcileTimeout,
+		DisablePerWorkspaceIngress:             disablePerWorkspaceIngress,
+		UnifiedGatewayNamespaces:               unifiedGatewayNS,
+		DeleteDeploymentOnSleep:                deleteDeploymentOnSleep,
+		WorkspaceTerminationGracePeriodSeconds: workspaceTerminationGracePeriodSeconds,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "workspace")
 		os.Exit(1)
@@ -375,6 +386,13 @@ func envBool(key string) bool {
 	default:
 		return false
 	}
+}
+
+func validateTerminationGracePeriodSeconds(sec int64) error {
+	if sec <= 0 {
+		return fmt.Errorf("must be > 0, got %d", sec)
+	}
+	return nil
 }
 
 // stripCachedObject drops fields the controller never reads before an object

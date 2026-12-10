@@ -1,5 +1,9 @@
 import type {
   DirectoryFilter,
+  OssCanaryResult,
+  OssOrphanCleanupResponse,
+  OssStatusResponse,
+  OssWorkspaceDiagnosis,
   WorkspaceDetail,
   WorkspaceListResponse,
   WorkspaceStats,
@@ -150,5 +154,20 @@ export const api = {
     request<{ url?: string }>('api/workspaces/wakeup', {
       method: 'POST',
       body: JSON.stringify({ userId, namespace }),
+    }),
+  ossStatus: (refresh = false) =>
+    request<OssStatusResponse>(`api/oss/status${refresh ? '?refresh=true' : ''}`),
+  ossProbe: () =>
+    request<OssCanaryResult>('api/oss/probe', {
+      method: 'POST',
+    }),
+  ossDiagnose: (name: string, namespace: string) =>
+    request<OssWorkspaceDiagnosis>(
+      `api/oss/workspaces/diagnose?name=${encodeURIComponent(name)}&namespace=${encodeURIComponent(namespace)}`,
+    ),
+  ossCleanupOrphans: (podNames: string[]) =>
+    request<OssOrphanCleanupResponse>('api/oss/orphans/cleanup', {
+      method: 'POST',
+      body: JSON.stringify({ podNames }),
     }),
 };

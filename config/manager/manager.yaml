@@ -85,6 +85,7 @@ spec:
           - --health-probe-bind-address=:8081
           - --disable-per-workspace-ingress=true
           - --unified-gateway-namespaces=bocomwork
+          - --workspace-termination-grace-period-seconds=10
           - --zap-devel=false
         image: controller:latest
         name: manager

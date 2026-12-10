@@ -159,8 +159,140 @@ export interface ConfirmRequest {
 }
 
 export type DirectoryFilter = 'all' | 'running' | 'idle' | 'failed';
-export type MainTab = 'directory' | 'studio' | 'egress' | 'batch';
+export type MainTab = 'directory' | 'studio' | 'egress' | 'batch' | 'oss';
 export type InspectorTab = 'json' | 'yaml' | 'curl';
+
+export interface OssComponentHealth {
+  name: string;
+  namespace: string;
+  desired: number;
+  ready: number;
+  available: number;
+  status: 'healthy' | 'degraded' | 'down' | string;
+  issues?: string[];
+}
+
+export interface OssAnomalyItem {
+  id: string;
+  category: string;
+  severity: 'critical' | 'warning' | string;
+  workspace?: string;
+  namespace?: string;
+  fusePod?: string;
+  node?: string;
+  pv?: string;
+  volumeAttachment?: string;
+  summary: string;
+  rootCause: string;
+  recommendation: string;
+  detectedAt: string;
+  details?: Record<string, string>;
+}
+
+export interface OssOrphanFusePod {
+  podName: string;
+  namespace: string;
+  node?: string;
+  pvName?: string;
+  volumeHandle?: string;
+  workspace?: string;
+  orphanDurationSeconds: number;
+  trafficCheckState: 'idle' | 'active' | 'unknown' | string;
+  rxBytesPerSec: number;
+  txBytesPerSec: number;
+  cleanable: boolean;
+  blockedReason?: string;
+  createdAt: string;
+}
+
+export interface OssCanaryStepResult {
+  name: string;
+  sizeBytes: number;
+  objectKey: string;
+  writeDurationMs: number;
+  verifyDurationMs: number;
+  cleanupDurationMs: number;
+  checksum?: string;
+  verified: boolean;
+  cleanedUp: boolean;
+  error?: string;
+}
+
+export interface OssCanaryResult {
+  runId: string;
+  trigger: 'scheduled' | 'manual' | string;
+  success: boolean;
+  startedAt: string;
+  finishedAt: string;
+  totalDurationMs: number;
+  steps: OssCanaryStepResult[];
+  error?: string;
+}
+
+export interface OssStatusSummary {
+  runningWorkspaces: number;
+  fusePodsTotal: number;
+  fusePodsReady: number;
+  fusePodsUnhealthy: number;
+  fusePodsOOM: number;
+  fakeRunningCount: number;
+  orphanFuseCount: number;
+  cleanableOrphanCount: number;
+  stuckAttachCount: number;
+  stuckDetachCount: number;
+}
+
+export interface OssStatusResponse {
+  generatedAt: string;
+  cluster: string;
+  summary: OssStatusSummary;
+  components: OssComponentHealth[];
+  anomalies: OssAnomalyItem[];
+  orphans: OssOrphanFusePod[];
+  latestCanary?: OssCanaryResult;
+  prometheusQueryEnabled: boolean;
+  canaryConfigured: boolean;
+}
+
+export interface OssLogErrorMatch {
+  category: string;
+  count: number;
+  sample: string;
+  rootCause: string;
+  recommendation: string;
+}
+
+export interface OssWorkspaceDiagnosis {
+  workspace: string;
+  namespace: string;
+  phase: string;
+  workspacePod?: string;
+  workspaceNode?: string;
+  pvcName?: string;
+  pvName?: string;
+  volumeHandle?: string;
+  volumeAttachment?: string;
+  attached: boolean;
+  fusePod?: string;
+  fuseNode?: string;
+  fusePhase?: string;
+  fuseReady: boolean;
+  fuseRestarts: number;
+  fuseLastTerminatedReason?: string;
+  recentLogs?: string[];
+  matchedErrors?: OssLogErrorMatch[];
+  healthy: boolean;
+  anomalies?: OssAnomalyItem[];
+  recommendations?: string[];
+}
+
+export interface OssOrphanCleanupResponse {
+  results: Array<{
+    podName: string;
+    deleted: boolean;
+    reason: string;
+  }>;
+}
 
 export interface BatchFailedSample {
   name: string;

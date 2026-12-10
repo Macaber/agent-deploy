@@ -98,6 +98,10 @@ const (
 	// terminatingDeployRequeueDelay is the short backoff used when waking a Workspace
 	// whose previous Deployment is still terminating (Task C1).
 	terminatingDeployRequeueDelay = 2 * time.Second
+
+	// DefaultWorkspaceTerminationGracePeriodSeconds is the default graceful
+	// termination window (seconds) applied to Workspace Pods before SIGKILL.
+	DefaultWorkspaceTerminationGracePeriodSeconds int64 = 10
 )
 
 // WorkspaceReconciler reconciles a Workspace object
@@ -139,6 +143,10 @@ type WorkspaceReconciler struct {
 	// a Workspace becomes Sleeping or Stopped (Task C1), letting K8s GC reclaim the
 	// Deployment and its ReplicaSet. Recreated on wakeup. Defaults to false.
 	DeleteDeploymentOnSleep bool
+	// WorkspaceTerminationGracePeriodSeconds sets TerminationGracePeriodSeconds on
+	// Workspace Pods before SIGKILL. Values <= 0 fall back to
+	// DefaultWorkspaceTerminationGracePeriodSeconds (10).
+	WorkspaceTerminationGracePeriodSeconds int64
 	// backfillStartedAtOnce ensures historical Workspaces missing StartedAt are backfilled only once on startup.
 	backfillStartedAtOnce sync.Once
 	// migrationCleanupDone caches namespaces whose legacy-egress cleanup has
@@ -1474,7 +1482,7 @@ func (r *WorkspaceReconciler) buildDesiredDeploymentSpec(
 			RuntimeClassName:              ws.Spec.Runtime.RuntimeClassName,
 			InitContainers:                initContainers,
 			SecurityContext:               podSecurityContext,
-			TerminationGracePeriodSeconds: int64Ptr(2),
+			TerminationGracePeriodSeconds: int64Ptr(r.workspaceTerminationGracePeriodSeconds()),
 			AutomountServiceAccountToken:  boolPtr(false),
 			EnableServiceLinks:            boolPtr(false),
 			Containers: []corev1.Container{
@@ -1614,8 +1622,12 @@ func syncDeploymentSpec(deploy *appsv1.Deployment, desiredReplicas int32, parts 
 		podSpec.RuntimeClassName = desiredPodSpec.RuntimeClassName
 		needsUpdate = true
 	}
-	if podSpec.TerminationGracePeriodSeconds == nil || *podSpec.TerminationGracePeriodSeconds != 2 {
-		podSpec.TerminationGracePeriodSeconds = int64Ptr(2)
+	if !reflect.DeepEqual(podSpec.TerminationGracePeriodSeconds, desiredPodSpec.TerminationGracePeriodSeconds) {
+		if desiredPodSpec.TerminationGracePeriodSeconds != nil {
+			podSpec.TerminationGracePeriodSeconds = int64Ptr(*desiredPodSpec.TerminationGracePeriodSeconds)
+		} else {
+			podSpec.TerminationGracePeriodSeconds = nil
+		}
 		needsUpdate = true
 	}
 	if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken {
@@ -1642,6 +1654,13 @@ func syncDeploymentSpec(deploy *appsv1.Deployment, desiredReplicas int32, parts 
 		needsUpdate = true
 	}
 	return needsUpdate, nil
+}
+
+func (r *WorkspaceReconciler) workspaceTerminationGracePeriodSeconds() int64 {
+	if r.WorkspaceTerminationGracePeriodSeconds > 0 {
+		return r.WorkspaceTerminationGracePeriodSeconds
+	}
+	return DefaultWorkspaceTerminationGracePeriodSeconds
 }
 
 type reconcileDeploymentResult struct {

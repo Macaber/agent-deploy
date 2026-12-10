@@ -59,6 +59,40 @@ subjects:
     name: workspace-metrics-agent
     namespace: agent-deploy-system
 ---
+# 授权 workspace-metrics-agent 读取 default 命名空间中的 OSS CSI 指标 Service/Endpoints
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: workspace-metrics-agent-oss-csi
+  namespace: default
+  labels:
+    app.kubernetes.io/name: workspace-metrics-agent
+    app.kubernetes.io/component: monitoring
+rules:
+  - apiGroups: [""]
+    resources: ["services", "endpoints", "pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: workspace-metrics-agent-oss-csi
+  namespace: default
+  labels:
+    app.kubernetes.io/name: workspace-metrics-agent
+    app.kubernetes.io/component: monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: workspace-metrics-agent-oss-csi
+subjects:
+  - kind: ServiceAccount
+    name: workspace-metrics-agent
+    namespace: agent-deploy-system
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -133,6 +167,117 @@ data:
             target_label: instance
           - target_label: job
             replacement: workspace-operator
+
+      # OSS CSI Attach/Detach sidecar（external-oss-attacher, 2 副本，:8080/metrics）
+      # 暴露 csi_sidecar_operations_seconds_* 与 process_start_time_seconds（csi-attacher v4.4.3 实际指标）。
+      - job_name: oss-csi-attacher
+        scheme: http
+        scrape_interval: 15s
+        scrape_timeout: 5s
+        kubernetes_sd_configs:
+          - role: endpoints
+            namespaces:
+              names:
+                - default
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_service_name]
+            regex: csi-controller-oss-metrics
+            action: keep
+          - source_labels: [__meta_kubernetes_endpoint_port_name]
+            regex: attacher-metrics
+            action: keep
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_endpoint_node_name]
+            target_label: node
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: instance
+          - target_label: job
+            replacement: oss-csi-attacher
+
+      # OSS CSI 控制面驱动容器（csi-controller, :11270/metrics）
+      - job_name: oss-csi-controller
+        scheme: http
+        scrape_interval: 30s
+        scrape_timeout: 10s
+        kubernetes_sd_configs:
+          - role: endpoints
+            namespaces:
+              names:
+                - default
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_service_name]
+            regex: csi-controller-oss-metrics
+            action: keep
+          - source_labels: [__meta_kubernetes_endpoint_port_name]
+            regex: driver-metrics
+            action: keep
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_endpoint_node_name]
+            target_label: node
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: instance
+          - target_label: job
+            replacement: oss-csi-controller
+
+      # OSS CSI 节点插件 DaemonSet（csi-plugin-oss, 每节点 1 副本，:11260/metrics）
+      - job_name: oss-csi-plugin
+        scheme: http
+        scrape_interval: 30s
+        scrape_timeout: 10s
+        kubernetes_sd_configs:
+          - role: endpoints
+            namespaces:
+              names:
+                - default
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_service_name]
+            regex: csi-plugin-oss-metrics
+            action: keep
+          - source_labels: [__meta_kubernetes_endpoint_port_name]
+            regex: metrics
+            action: keep
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_endpoint_node_name]
+            target_label: node
+          - source_labels: [__meta_kubernetes_endpoint_node_name]
+            target_label: instance
+          - target_label: job
+            replacement: oss-csi-plugin
+
+      # OSS Watchdog（四组件状态对账与端到端 OSS 同步金丝雀，agent-deploy-system/oss-watchdog:9090）
+      - job_name: oss-watchdog
+        scheme: http
+        scrape_interval: 15s
+        scrape_timeout: 5s
+        kubernetes_sd_configs:
+          - role: endpoints
+            namespaces:
+              names:
+                - agent-deploy-system
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_service_name]
+            regex: oss-watchdog
+            action: keep
+          - source_labels: [__meta_kubernetes_endpoint_port_name]
+            regex: metrics
+            action: keep
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: instance
+          - target_label: job
+            replacement: oss-watchdog
 
     remote_write:
       # ⚠️ 改成外部 Prometheus 的 Remote Write 接收地址
